@@ -159,7 +159,7 @@ class RelayConnectionTest {
             assertArrayEquals("\u001b[31mhello".toByteArray(), output.data)
             assertEquals(120, output.width); assertEquals(60, output.height); assertTrue(output.full)
             assertEquals("HERDLINK_TEST", connection.readPaneText(p))
-            val control = connection.openTerminal(p, true, 60, 20)
+            val control = connection.openTerminal(p, true, 60, 20, controlEpoch = connection.grantControl(p))
             withTimeout(5_000) { while (control.streamId == null) delay(20) }
             connection.input(control, ByteArray(4097)) // must not send or split
             connection.input(control, "ok\r".toByteArray())

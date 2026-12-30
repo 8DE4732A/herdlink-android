@@ -38,6 +38,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -209,6 +210,7 @@ private fun statusLabel(phase: LinkPhase) = when (phase) {
 private fun MachineCard(c: RelayConnection, onOpen: () -> Unit, onRemove: () -> Unit) {
     val state by c.state.collectAsStateWithLifecycle()
     val snapshot by c.snapshot.collectAsStateWithLifecycle()
+    val selection by c.selection.collectAsStateWithLifecycle()
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(1.dp, Color(0xFF344743))) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -225,10 +227,13 @@ private fun MachineCard(c: RelayConnection, onOpen: () -> Unit, onRemove: () -> 
                     color = Color(0xFFFFCD86))
             }
             if (snapshot.loaded) {
-                Text("${snapshot.panes.count { it.status == "blocked" }} waiting · " +
+                Text("${selection.machine.label} · ${snapshot.panes.count { it.status == "blocked" }} waiting · " +
                     "${snapshot.panes.count { it.status == "working" }} working · ${snapshot.panes.size} panes" +
                     if (state.phase != LinkPhase.ONLINE) " (last seen)" else "")
-            } else if (state.phase == LinkPhase.ONLINE) Text("Loading sessions…")
+            } else if (state.phase == LinkPhase.ONLINE) {
+                Text(snapshot.error ?: "Loading ${selection.machine.label} sessions…",
+                    style = MaterialTheme.typography.bodySmall)
+            }
             if (state.message.isNotBlank()) Text(state.message, color = Color(0xFFB7C2BF),
                 style = MaterialTheme.typography.bodySmall)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -244,14 +249,33 @@ private fun MachineCard(c: RelayConnection, onOpen: () -> Unit, onRemove: () -> 
 private fun MachineScreen(c: RelayConnection, onBack: () -> Unit, onPane: (Pane) -> Unit) {
     val state by c.state.collectAsStateWithLifecycle()
     val snapshot by c.snapshot.collectAsStateWithLifecycle()
+    val directory by c.directory.collectAsStateWithLifecycle()
+    val selection by c.selection.collectAsStateWithLifecycle()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(c, state.phase, lifecycle) {
+        if (state.phase == LinkPhase.ONLINE) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                var first = true
+                while (true) {
+                    c.refreshMachines()
+                    // Local uses lifecycle invalidation events. Only the selected
+                    // remote server gets a periodic snapshot, not all saved hosts.
+                    if (first || c.selection.value.machine.remote || !c.snapshot.value.loaded) c.refresh()
+                    first = false
+                    delay(15_000)
+                }
+            }
+        }
+    }
     Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
         TextButton(onClick = onBack) { Text("‹ Hosts") }
         Column(Modifier.weight(1f)) {
             Text(c.profile.hostName, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(statusLabel(state.phase) + (state.snapshotRttMs?.let { " · ${it} ms" } ?: ""))
+            Text("Host " + statusLabel(state.phase) + (state.snapshotRttMs?.let { " · ${it} ms" } ?: ""))
         }
-        TextButton(onClick = { if (state.phase == LinkPhase.ONLINE) c.refresh() else c.reconnect() },
-            enabled = state.phase != LinkPhase.BLOCKED) { Text("Refresh") }
+        TextButton(onClick = {
+            if (state.phase == LinkPhase.ONLINE) { c.refreshMachines(); c.refresh() } else c.reconnect()
+        }, enabled = state.phase != LinkPhase.BLOCKED) { Text("Refresh") }
     }
     HorizontalDivider()
     if (c.profile.cleartextRelay) {
@@ -259,19 +283,50 @@ private fun MachineScreen(c: RelayConnection, onBack: () -> Unit, onPane: (Pane)
             Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
             color = Color(0xFFFFCD86), style = MaterialTheme.typography.labelMedium)
     }
+    Text("Herdr machines", Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+        style = MaterialTheme.typography.labelLarge)
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        directory.machines.forEach { machine ->
+            val label = if (machine.remote) machine.label else "Local"
+            if (selection.machine.id == machine.id) Button(onClick = { c.refresh() },
+                enabled = state.phase == LinkPhase.ONLINE) { Text(label, maxLines = 1) }
+            else OutlinedButton(onClick = { c.selectMachine(machine.id) },
+                enabled = state.phase == LinkPhase.ONLINE) { Text(label, maxLines = 1) }
+        }
+    }
+    val directoryNote = when {
+        !directory.loaded -> "Loading saved machines…"
+        directory.legacy -> "Update Host to browse saved Herdr machines."
+        directory.warning != null -> directory.warning
+        !directory.shared -> "Enable saved-machine sharing in the HerdLink plugin on the Host."
+        directory.machines.size == 1 -> "No saved machines shared by this Host."
+        else -> null
+    }
+    if (directoryNote != null) Text(directoryNote, Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+        color = Color(0xFFB7C2BF), style = MaterialTheme.typography.bodySmall)
+    Text(if (selection.machine.remote) "Remote · ${selection.machine.label}" else "Local · ${c.profile.hostName}",
+        Modifier.padding(horizontal = 12.dp, vertical = 6.dp), style = MaterialTheme.typography.titleMedium)
     if (state.phase != LinkPhase.ONLINE && state.message.isNotEmpty()) {
         Text(state.message, Modifier.padding(16.dp))
     }
-    if (snapshot.loaded && snapshot.panes.isEmpty()) {
+    if (snapshot.error != null) {
+        Text(snapshot.error!!, Modifier.padding(12.dp), color = MaterialTheme.colorScheme.error)
+    } else if (snapshot.loaded && snapshot.panes.isEmpty()) {
         Text("No open Herdr panes", Modifier.padding(24.dp))
     } else if (!snapshot.loaded) {
-        Text(if (state.phase == LinkPhase.ONLINE) "Loading sessions…" else "Waiting for machine",
-            Modifier.padding(24.dp))
+        Text(if (state.phase != LinkPhase.ONLINE) "Waiting for Host"
+            else if (selection.machine.remote) "Connecting to ${selection.machine.label}…"
+            else "Loading sessions…", Modifier.padding(24.dp))
+    } else if (snapshot.loading) {
+        Text("Refreshing…", Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.labelSmall)
     }
+    val scopedPanes = if (snapshot.machineId == selection.machine.id && snapshot.generation == selection.generation)
+        snapshot.panes else emptyList()
     LazyColumn(contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        items(snapshot.panes, key = { it.id }) { p ->
-            Card(onClick = { onPane(p) }, enabled = state.phase == LinkPhase.ONLINE,
+        items(scopedPanes, key = { "${it.machineId}/${it.generation}/${it.id}" }) { p ->
+            Card(onClick = { onPane(p) }, enabled = state.phase == LinkPhase.ONLINE && snapshot.error == null,
                 modifier = Modifier.fillMaxWidth()) {
                 Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
@@ -297,79 +352,131 @@ private fun MachineScreen(c: RelayConnection, onBack: () -> Unit, onPane: (Pane)
 @Composable
 private fun TerminalScreen(connection: RelayConnection, pane: Pane, onBack: () -> Unit) {
     val state by connection.state.collectAsStateWithLifecycle()
-    var writable by remember(pane.id) { mutableStateOf(false) }
-    var confirm by remember { mutableStateOf(false) }
-    var renderVersion by remember { mutableIntStateOf(0) }
-    var current by remember(renderVersion) { mutableStateOf<TerminalSession?>(null) }
-    var error by remember(renderVersion) { mutableStateOf<String?>(null) }
-    var textMode by remember(pane.id) { mutableStateOf(false) }
-    var autoFallbackUsed by remember(pane.id) { mutableStateOf(false) }
-    var hasVisibleOutput by remember(renderVersion) { mutableStateOf(false) }
-    var renderedChunks by remember(renderVersion) { mutableIntStateOf(0) }
-    var textSnapshot by remember(pane.id) { mutableStateOf("") }
-    var textStatus by remember(pane.id) { mutableStateOf("Loading recent terminal text…") }
+    val selection by connection.selection.collectAsStateWithLifecycle()
+    var controlEpoch by remember(pane) { mutableStateOf<Long?>(null) }
+    val writable = controlEpoch != null
+    var confirm by remember(pane) { mutableStateOf(false) }
+    var renderVersion by remember(pane) { mutableIntStateOf(0) }
+    var current by remember(pane, renderVersion) { mutableStateOf<TerminalSession?>(null) }
+    var error by remember(pane, renderVersion) { mutableStateOf<String?>(null) }
+    var textMode by remember(pane) { mutableStateOf(false) }
+    var autoFallbackUsed by remember(pane) { mutableStateOf(false) }
+    var hasVisibleOutput by remember(pane, renderVersion) { mutableStateOf(false) }
+    var renderedChunks by remember(pane, renderVersion) { mutableIntStateOf(0) }
+    var textSnapshot by remember(pane) { mutableStateOf("") }
+    var textStatus by remember(pane) { mutableStateOf("Loading recent terminal text…") }
+    var textHealthy by remember(pane) { mutableStateOf(false) }
     val status = current?.status?.collectAsStateWithLifecycle()?.value ?: "Opening terminal…"
-    // A successfully opened ANSI stream may still return a cropped blank frame,
-    // or WebView may not draw it. Never leave the user staring at an empty pane.
+    val paneCurrent = selection.permits(pane)
+    val paneMachineLabel = remember(pane) { selection.machine.label }
+
+    // A grant never survives disconnection, machine switch or stream closure.
+    LaunchedEffect(state.phase, status, current, paneCurrent) {
+        if (writable && (state.phase != LinkPhase.ONLINE || current?.stopped == true || !paneCurrent)) {
+            controlEpoch = null
+            confirm = false
+            renderVersion++
+        }
+        if (state.phase != LinkPhase.ONLINE || !paneCurrent) confirm = false
+    }
+
+    // On display error or visible-output timeout, release any live controller
+    // before showing text. Control on the fallback is a new explicit action.
     LaunchedEffect(renderVersion, status, error, textMode, writable, state.phase) {
-        if (!textMode && !writable && !autoFallbackUsed && state.phase == LinkPhase.ONLINE &&
+        if (!textMode && state.phase == LinkPhase.ONLINE &&
+            (!autoFallbackUsed || writable && error != null) &&
             (status == "Read only" || error != null || current?.stopped == true)) {
             if (error == null && current?.stopped != true) delay(3500)
             if (!hasVisibleOutput || error != null || current?.stopped == true) {
+                current?.let { connection.stopTerminal(it) }
+                controlEpoch = null
                 autoFallbackUsed = true
                 textMode = true
+                renderVersion++
             }
         }
     }
+
+    // Text viewing itself stays read-only. An explicit confirmed grant opens
+    // a separate true Herdr control stream that discards ANSI frames instead
+    // of rendering them. Input uses that exact stream and terminal identity.
+    if (textMode) {
+        DisposableEffect(connection, pane, controlEpoch, renderVersion) {
+            val grant = controlEpoch
+            val session = if (grant != null) connection.openTerminal(pane, true, 80, 30,
+                controlEpoch = grant, discardOutput = true) else null
+            current = session
+            onDispose { session?.let { connection.stopTerminal(it) } }
+        }
+    }
+
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(textMode, state.phase, pane.id, lifecycle) {
-        if (textMode && state.phase == LinkPhase.ONLINE) {
+    LaunchedEffect(textMode, state.phase, pane, paneCurrent, lifecycle) {
+        if (textMode && state.phase == LinkPhase.ONLINE && paneCurrent) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 textStatus = "Loading recent terminal text…"
+                textHealthy = false
                 while (true) {
                     try {
+                        textHealthy = false
+                        textStatus = "Refreshing recent terminal text…"
                         textSnapshot = connection.readPaneText(pane)
+                        textHealthy = true
                         textStatus = if (textSnapshot.isBlank()) "No terminal text yet · refreshing" else "Recent text · auto-refresh"
-                    } catch (_: TimeoutCancellationException) { textStatus = "Text request timed out · retrying" }
-                    catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { textStatus = "Text unavailable · retrying" }
-                    delay(2000)
+                    } catch (_: TimeoutCancellationException) {
+                        textSnapshot = ""
+                        textHealthy = false
+                        textStatus = "Text request timed out · retrying"
+                    } catch (e: CancellationException) { throw e }
+                    catch (_: Exception) {
+                        textSnapshot = ""
+                        textHealthy = false
+                        textStatus = if (pane.machineId == LOCAL_MACHINE_ID) "Text unavailable · retrying"
+                            else "Remote text unavailable. Check SSH authentication on Host."
+                    }
+                    delay(if (pane.machineId == LOCAL_MACHINE_ID) 2000 else 5000)
                 }
             }
-        } else if (textMode) {
-            textSnapshot = ""
-            textStatus = "Waiting for connection"
         } else {
+            textHealthy = false
             textSnapshot = ""
+            if (textMode) textStatus = "Waiting for connection"
         }
     }
     val canInput = writable && current?.stopped == false && current?.streamId != null &&
-        state.phase == LinkPhase.ONLINE
+        state.phase == LinkPhase.ONLINE && paneCurrent && (!textMode || textHealthy)
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("‹ Back") }
             Column(Modifier.weight(1f)) {
                 Text(pane.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(if (writable) "Control" else "Read only", color =
+                Text("$paneMachineLabel · ${if (writable) "Control" else "Read only"}", color =
                     if (writable) Color(0xFFFFCD86) else MaterialTheme.colorScheme.primary,
                     style = MaterialTheme.typography.labelMedium)
             }
-            OutlinedButton(enabled = !textMode && state.phase == LinkPhase.ONLINE && (writable || pane.terminalId != null), onClick = {
-                if (writable) { writable = false; renderVersion++ }
-                else confirm = true
+            OutlinedButton(enabled = writable || state.phase == LinkPhase.ONLINE && paneCurrent && pane.terminalId != null, onClick = {
+                if (writable) {
+                    current?.let { connection.stopTerminal(it) }
+                    controlEpoch = null
+                    renderVersion++
+                } else confirm = true
             }) { Text(if (writable) "Release" else "Take control") }
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(if (textMode) textStatus else error ?: if (status == "Read only" || status == "Control") "$status · $renderedChunks chunks" else status, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
-            TextButton(enabled = !writable, onClick = {
+            val displayStatus = if (!paneCurrent) "Machine changed. Return to sessions."
+                else if (textMode) (if (writable) "$status · " else "") + textStatus
+                else error ?: if (status == "Read only" || status == "Control") "$status · $renderedChunks chunks" else status
+            Text(displayStatus, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
+            TextButton(enabled = !writable && state.phase == LinkPhase.ONLINE && paneCurrent, onClick = {
                 autoFallbackUsed = true
-                if (textMode) { textMode = false; renderVersion++ }
-                else textMode = true
+                current?.let { connection.stopTerminal(it) }
+                textMode = !textMode
+                renderVersion++
             }) { Text(if (textMode) "Live view" else "Text view") }
             if (!textMode && (current?.stopped == true || error != null)) {
-                TextButton(enabled = state.phase == LinkPhase.ONLINE, onClick = {
-                    // After reconnect, control must always be explicitly requested again.
-                    writable = false
+                TextButton(enabled = state.phase == LinkPhase.ONLINE && paneCurrent, onClick = {
+                    current?.let { connection.stopTerminal(it) }
+                    controlEpoch = null
                     renderVersion++
                 }) { Text("Reopen") }
             }
@@ -377,23 +484,24 @@ private fun TerminalScreen(connection: RelayConnection, pane: Pane, onBack: () -
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (textMode) {
                 Column(Modifier.fillMaxSize().padding(12.dp).verticalScroll(rememberScrollState())) {
-                    Text("Read only · recent output (not an interactive terminal) · live chunks: $renderedChunks", style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary)
+                    Text(if (writable) "Control · recent output snapshots" else "Read only · recent output",
+                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                     SelectionContainer {
                         Text(textSnapshot.ifBlank { textStatus }, modifier = Modifier.padding(top = 8.dp),
                             fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 16.sp)
                     }
                 }
             } else {
-                key(renderVersion) {
+                key(pane.machineId, pane.generation, renderVersion) {
                     AndroidView(factory = { context ->
-                        TerminalView(context, connection, pane, writable,
-                            onSession = { current = it }, onDisplay = { renderedChunks++; if (it) hasVisibleOutput = true }, onError = { error = it })
+                        TerminalView(context, connection, pane, writable, controlEpoch,
+                            onSession = { current = it }, onDisplay = { renderedChunks++; if (it) hasVisibleOutput = true },
+                            onError = { error = it })
                     }, modifier = Modifier.fillMaxSize(), onRelease = { it.dispose() })
                 }
             }
         }
-        var text by remember { mutableStateOf("") }
+        var text by remember(pane, renderVersion) { mutableStateOf("") }
         if (writable) {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -421,8 +529,18 @@ private fun TerminalScreen(connection: RelayConnection, pane: Pane, onBack: () -
     if (confirm) {
         AlertDialog(onDismissRequest = { confirm = false },
             title = { Text("Take terminal control?") },
-            text = { Text("This lets your phone type commands into the live Herdr terminal and may take input ownership from another remote viewer. Release to return to read-only mode.") },
-            confirmButton = { TextButton(onClick = { confirm = false; writable = true; renderVersion++ }) { Text("Take control") } },
+            text = { Text("You can type into this live Herdr terminal on $paneMachineLabel. This may take input ownership from another viewer. Release to return to read-only mode.") },
+            confirmButton = { TextButton(onClick = {
+                confirm = false
+                val grant = connection.grantControl(pane)
+                if (grant != null) {
+                    // Stop any old observer, then open a new stream with the
+                    // current authenticated socket's explicit grant.
+                    current?.let { connection.stopTerminal(it) }
+                    controlEpoch = grant
+                    renderVersion++
+                }
+            }) { Text("Take control") } },
             dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } })
     }
 }

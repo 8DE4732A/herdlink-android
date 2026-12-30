@@ -156,6 +156,50 @@ internal class NoiseInitiator(privateKey: ByteArray, private val hostKey: ByteAr
     }
 }
 
+internal const val LOCAL_MACHINE_ID = "local"
+
+internal data class HerdrMachine(val id: String, val label: String, val kind: String) {
+    val remote: Boolean get() = id != LOCAL_MACHINE_ID
+    companion object {
+        val LOCAL = HerdrMachine(LOCAL_MACHINE_ID, "Local", "local")
+    }
+}
+
+internal data class MachineDirectory(
+    val machines: List<HerdrMachine> = listOf(HerdrMachine.LOCAL),
+    val shared: Boolean = false,
+    val loaded: Boolean = false,
+    val legacy: Boolean = false,
+    val warning: String? = null,
+) {
+    companion object {
+        private val remoteId = Regex("[0-9a-f]{32}")
+        fun from(result: JSONObject): MachineDirectory {
+            val shared = result.optBoolean("shared", false)
+            val remote = if (shared) result.objects("machines").mapNotNull { item ->
+                val id = item.optString("id")
+                val label = item.optString("label")
+                if (!remoteId.matches(id) || item.optString("kind") != "remote" ||
+                    !item.optBoolean("enabled", false) || label.isBlank() ||
+                    label.length > 128 || label.any(Char::isISOControl)
+                ) null else HerdrMachine(id, label, "remote")
+            }.distinctBy(HerdrMachine::id).take(128) else emptyList()
+            val warning = if (result.optString("warning").isNotBlank()) "Saved machines unavailable on Host" else null
+            return MachineDirectory(listOf(HerdrMachine.LOCAL) + remote, shared, true, warning = warning)
+        }
+    }
+}
+
+internal data class MachineSelection(val machine: HerdrMachine = HerdrMachine.LOCAL, val generation: Long = 0) {
+    fun permits(pane: Pane): Boolean = pane.machineId == machine.id && pane.generation == generation
+}
+
+/** Local operations omit the routing field for compatibility with older Hosts. */
+internal fun JSONObject.routeTo(machineId: String): JSONObject = apply {
+    require(machineId == LOCAL_MACHINE_ID || machineId.matches(Regex("[0-9a-f]{32}")))
+    if (machineId != LOCAL_MACHINE_ID) put("machine_id", machineId)
+}
+
 internal data class Pane(
     val id: String,
     val terminalId: String?,
@@ -163,10 +207,19 @@ internal data class Pane(
     val workspace: String,
     val status: String,
     val agent: String?,
+    val machineId: String = LOCAL_MACHINE_ID,
+    val generation: Long = 0,
 )
-internal data class SessionSnapshot(val panes: List<Pane> = emptyList(), val loaded: Boolean = false) {
+internal data class SessionSnapshot(
+    val panes: List<Pane> = emptyList(),
+    val loaded: Boolean = false,
+    val machineId: String = LOCAL_MACHINE_ID,
+    val generation: Long = 0,
+    val loading: Boolean = false,
+    val error: String? = null,
+) {
     companion object {
-        fun from(result: JSONObject): SessionSnapshot {
+        fun from(result: JSONObject, selection: MachineSelection = MachineSelection()): SessionSnapshot {
             val snap = result.optJSONObject("snapshot") ?: result
             val names = mutableMapOf<String, String>()
             val tabs = mutableMapOf<String, String>()
@@ -184,11 +237,11 @@ internal data class SessionSnapshot(val panes: List<Pane> = emptyList(), val loa
                 val agent = listOf(a?.optString("display_agent"), a?.optString("agent"), a?.optString("name"),
                     p.optString("display_agent"), p.optString("agent")).firstOrNull { !it.isNullOrBlank() && it != "null" }
                 Pane(id, p.optString("terminal_id").takeIf { it.isNotBlank() && it != "null" }, title, w, a?.optString("agent_status", p.optString("agent_status", "unknown"))
-                    ?: p.optString("agent_status", "unknown"), agent)
+                    ?: p.optString("agent_status", "unknown"), agent, selection.machine.id, selection.generation)
             }.distinctBy(Pane::id).sortedWith(compareBy<Pane> {
                 when (it.status) { "blocked" -> 0; "working" -> 1; "done" -> 2; else -> 3 }
             }.thenBy { it.workspace }.thenBy { it.title })
-            return SessionSnapshot(panes, true)
+            return SessionSnapshot(panes, true, selection.machine.id, selection.generation)
         }
     }
 }

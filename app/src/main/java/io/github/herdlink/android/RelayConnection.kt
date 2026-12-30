@@ -1,5 +1,7 @@
 package io.github.herdlink.android
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,7 +32,7 @@ internal data class LinkState(val phase: LinkPhase, val message: String = "", va
 
 internal data class TerminalOutput(val data: ByteArray, val width: Int, val height: Int, val full: Boolean)
 
-internal class TerminalSession(val pane: Pane, val writable: Boolean) {
+internal class TerminalSession(val pane: Pane, val writable: Boolean, private val discardOutput: Boolean = false) {
     private data class Output(val streamId: String, val frame: TerminalOutput)
     private val chunks = ArrayDeque<Output>()
     private var bytes = 0
@@ -63,6 +65,9 @@ internal class TerminalSession(val pane: Pane, val writable: Boolean) {
     @Synchronized
     fun receive(id: String, data: ByteArray, width: Int = 0, height: Int = 0, full: Boolean = false): Boolean {
         if (stopped || (streamId != null && streamId != id)) return true
+        // Native Text control needs a real stream for input ownership, but
+        // never renders or stores its ANSI frames. Discard immediately.
+        if (discardOutput) return true
         if (bytes + data.size > 512 * 1024 || chunks.size >= 256) return false
         chunks.addLast(Output(id, TerminalOutput(data, width, height, full)))
         bytes += data.size
@@ -131,6 +136,11 @@ internal class RelayConnection(
     val state = _state.asStateFlow()
     private val _snapshot = MutableStateFlow(SessionSnapshot())
     val snapshot = _snapshot.asStateFlow()
+    private val _directory = MutableStateFlow(MachineDirectory())
+    val directory = _directory.asStateFlow()
+    private val _selection = MutableStateFlow(MachineSelection())
+    val selection = _selection.asStateFlow()
+    private var directoryJob: Job? = null
     private var sequence = 0L
     private var epoch = 0L
     private val pending = mutableMapOf<String, CompletableDeferred<JSONObject>>()
@@ -250,7 +260,10 @@ internal class RelayConnection(
                         step = Step.ACTIVE
                         backoff = 1L
                         _state.value = LinkState(LinkPhase.ONLINE)
-                        invalidateSnapshot()
+                        // Restore directory before any previously selected remote route is used.
+                        _directory.value = MachineDirectory()
+                        if (_selection.value.machine.remote) refreshMachines()
+                        else invalidateSnapshot()
                     }
                     Step.ACTIVE -> dispatch(decrypt(bytes))
                     Step.ADMISSION_CHALLENGE, Step.ADMISSION_ACK, Step.READY -> throw RelayAuthRejected()
@@ -316,10 +329,15 @@ internal class RelayConnection(
                 val id = m.getString("id")
                 val request = pending.remove(id) ?: return
                 val error = m.optJSONObject("error")
-                if (error != null) request.completeExceptionally(RpcException(error.optString("code", "remote"), "Remote operation rejected"))
-                else request.complete(m.optJSONObject("result") ?: JSONObject())
+                if (error != null) {
+                    // Only classify known fixed messages; never display upstream SSH paths or secrets.
+                    val code = error.optString("code", "remote")
+                    val safeCode = if (code == "request_failed" && error.optString("message") == "unsupported method")
+                        "unsupported_method" else code
+                    request.completeExceptionally(RpcException(safeCode, "Remote operation rejected"))
+                } else request.complete(m.optJSONObject("result") ?: JSONObject())
             }
-            "event" -> if (m.optString("event") == "snapshot.invalidated") invalidateSnapshot()
+            "event" -> if (m.optString("event") == "snapshot.invalidated" && !_selection.value.machine.remote) invalidateSnapshot()
             "terminal.output" -> {
                 val streamId = m.getString("stream_id")
                 val s = terminal ?: return
@@ -352,22 +370,54 @@ internal class RelayConnection(
         }
         return id to deferred
     }
-    private suspend fun awaitRequest(request: Pair<String, CompletableDeferred<JSONObject>>): JSONObject =
-        try { withTimeout(12_000) { request.second.await() } }
+    private suspend fun awaitRequest(request: Pair<String, CompletableDeferred<JSONObject>>, timeoutMs: Long = 12_000): JSONObject =
+        try { withTimeout(timeoutMs) { request.second.await() } }
         finally { synchronized(this) { pending.remove(request.first) } }
 
-    private suspend fun rpc(method: String, params: JSONObject = JSONObject(), expectedEpoch: Long? = null): JSONObject =
-        awaitRequest(synchronized(this) {
-            check(expectedEpoch == null || expectedEpoch == epoch) { "Connection changed" }
-            begin(method, params)
-        })
+    private class StaleSelection : IllegalStateException("Machine selection changed")
 
-    /** Read-only, bounded fallback using the existing Herdr API, independent of ANSI/WebView. */
+    private fun machineAvailable(machine: HerdrMachine): Boolean =
+        !machine.remote || (_directory.value.loaded && _directory.value.shared &&
+            _directory.value.machines.any { it.id == machine.id })
+
+    private fun currentPane(pane: Pane): Boolean =
+        _selection.value.permits(pane) && machineAvailable(_selection.value.machine)
+
+    private suspend fun rpc(
+        method: String,
+        params: JSONObject = JSONObject(),
+        expectedEpoch: Long? = null,
+        expectedSelection: MachineSelection? = null,
+        timeoutMs: Long = if (expectedSelection?.machine?.remote == true) 30_000 else 12_000,
+    ): JSONObject = awaitRequest(synchronized(this) {
+        check(expectedEpoch == null || expectedEpoch == epoch) { "Connection changed" }
+        if (expectedSelection != null &&
+            (expectedSelection.generation != _selection.value.generation ||
+                expectedSelection.machine.id != _selection.value.machine.id ||
+                !machineAvailable(expectedSelection.machine))
+        ) throw StaleSelection()
+        begin(method, params)
+    }, timeoutMs)
+
+    /** An explicit UI confirmation is valid only for this authenticated socket and selected machine. */
+    @Synchronized
+    fun grantControl(pane: Pane): Long? =
+        if (step == Step.ACTIVE && currentPane(pane) && !pane.terminalId.isNullOrBlank()) epoch else null
+
+    /** Read-only, bounded fallback using only the selected server's Herdr API. */
     suspend fun readPaneText(pane: Pane): String {
+        val (expected, machine) = synchronized(this) {
+            if (!currentPane(pane)) throw StaleSelection()
+            epoch to _selection.value
+        }
         suspend fun read(lines: Int): String {
             val params = JSONObject().put("pane_id", pane.id).put("source", "recent").put("lines", lines)
+                .routeTo(pane.machineId)
             pane.terminalId?.let { params.put("terminal_id", it) }
-            val result = rpc("pane.read", params)
+            val result = rpc("pane.read", params, expected, machine)
+            synchronized(this) {
+                if (expected != epoch || !currentPane(pane)) throw StaleSelection()
+            }
             return (result.optJSONObject("read") ?: result).getString("text")
         }
         return try { read(60) } catch (e: RpcException) {
@@ -377,37 +427,112 @@ internal class RelayConnection(
     }
 
     @Synchronized
+    fun refreshMachines() {
+        if (step != Step.ACTIVE || directoryJob?.isActive == true || _directory.value.legacy) return
+        val expected = epoch
+        directoryJob = scope.launch {
+            val discovered = try {
+                MachineDirectory.from(rpc("machines.list", expectedEpoch = expected))
+            } catch (e: RpcException) {
+                if (e.code == "unsupported_method") MachineDirectory(loaded = true, legacy = true)
+                else MachineDirectory(loaded = true, warning = "Saved machines unavailable on Host")
+            } catch (_: TimeoutCancellationException) {
+                MachineDirectory(loaded = true, warning = "Saved machines request timed out")
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { MachineDirectory(loaded = true, warning = "Saved machines unavailable on Host") }
+            synchronized(this@RelayConnection) {
+                if (expected == epoch && step == Step.ACTIVE) {
+                    directoryJob = null
+                    val wasAvailable = machineAvailable(_selection.value.machine)
+                    _directory.value = discovered
+                    val selected = _selection.value
+                    val listed = discovered.machines.firstOrNull { it.id == selected.machine.id }
+                    if (selected.machine.remote && listed == null) {
+                        if (wasAvailable) changeSelection(selected.machine)
+                        _snapshot.value = emptySnapshot(error = "Machine is no longer shared or available. Select another machine.")
+                    } else if (listed != null && selected.machine.remote) {
+                        if (listed.label != selected.machine.label) _selection.value = selected.copy(machine = listed)
+                        if (!wasAvailable) invalidateSnapshot()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun emptySnapshot(loading: Boolean = false, error: String? = null): SessionSnapshot {
+        val selected = _selection.value
+        return SessionSnapshot(machineId = selected.machine.id, generation = selected.generation,
+            loading = loading, error = error)
+    }
+
+    private fun changeSelection(machine: HerdrMachine) {
+        terminal?.let { stopTerminal(it, "Machine switched") }
+        _selection.value = MachineSelection(machine, _selection.value.generation + 1)
+        dirty = false
+        refreshJob?.cancel()
+        refreshJob = null
+        _snapshot.value = emptySnapshot()
+        _state.value = _state.value.copy(snapshotRttMs = null)
+    }
+
+    @Synchronized
+    fun selectMachine(machineId: String) {
+        val selected = _directory.value.machines.firstOrNull { it.id == machineId } ?: return
+        if (!machineAvailable(selected)) return
+        if (selected.id != _selection.value.machine.id) changeSelection(selected)
+        invalidateSnapshot()
+    }
+
+    @Synchronized
     fun refresh() = invalidateSnapshot()
 
     private fun invalidateSnapshot() {
+        if (step != Step.ACTIVE) return
+        val machine = _selection.value
+        if (!machineAvailable(machine.machine)) {
+            _snapshot.value = emptySnapshot(loading = !_directory.value.loaded,
+                error = if (_directory.value.loaded) "Machine is not shared or unavailable. Select another machine." else null)
+            return
+        }
         dirty = true
-        if (step != Step.ACTIVE || refreshJob?.isActive == true) return
+        if (refreshJob?.isActive == true) return
         val expected = epoch
+        _snapshot.value = _snapshot.value.copy(loading = true, error = null)
         refreshJob = scope.launch {
             try {
                 while (true) {
                     val should = synchronized(this@RelayConnection) {
-                        val yes = expected == epoch && dirty && step == Step.ACTIVE
-                        if (expected == epoch) dirty = false
+                        val same = expected == epoch && machine.generation == _selection.value.generation
+                        val yes = same && dirty && step == Step.ACTIVE
+                        if (same) dirty = false
                         yes
                     }
                     if (!should) break
                     delay(100)
                     val started = System.nanoTime()
-                    val result = rpc("snapshot", expectedEpoch = expected)
+                    val result = rpc("snapshot", JSONObject().routeTo(machine.machine.id), expected, machine)
                     val elapsed = (System.nanoTime() - started) / 1_000_000
                     synchronized(this@RelayConnection) {
-                        if (expected == epoch && step == Step.ACTIVE) {
-                            _snapshot.value = SessionSnapshot.from(result)
+                        if (expected == epoch && step == Step.ACTIVE &&
+                            machine.generation == _selection.value.generation && machineAvailable(machine.machine)) {
+                            _snapshot.value = SessionSnapshot.from(result, _selection.value)
                             _state.value = _state.value.copy(snapshotRttMs = elapsed)
                         }
                     }
                 }
-            } catch (_: Exception) {
-                // Reconnect or a later event can retry this read-only request.
+            } catch (e: Exception) {
+                if (e is CancellationException && e !is TimeoutCancellationException) throw e
+                synchronized(this@RelayConnection) {
+                    if (expected == epoch && machine.generation == _selection.value.generation && step == Step.ACTIVE) {
+                        _snapshot.value = emptySnapshot(error = if (machine.machine.remote)
+                            "Remote machine unavailable. Check its SSH connection and authentication on the Host."
+                            else "Local sessions unavailable. Refresh and try again.")
+                        _state.value = _state.value.copy(snapshotRttMs = null)
+                    }
+                }
             } finally {
                 synchronized(this@RelayConnection) {
-                    if (expected == epoch) {
+                    if (expected == epoch && machine.generation == _selection.value.generation) {
                         refreshJob = null
                         if (dirty && step == Step.ACTIVE) invalidateSnapshot()
                     }
@@ -417,31 +542,44 @@ internal class RelayConnection(
     }
 
     @Synchronized
-    fun openTerminal(pane: Pane, writable: Boolean, cols: Int, rows: Int): TerminalSession {
-        if (writable && pane.terminalId.isNullOrBlank()) {
-            return TerminalSession(pane, false).apply { close("Refresh sessions before taking control.") }
+    fun openTerminal(
+        pane: Pane, writable: Boolean, cols: Int, rows: Int,
+        controlEpoch: Long? = null, discardOutput: Boolean = false,
+    ): TerminalSession {
+        if (step != Step.ACTIVE || !currentPane(pane)) {
+            return TerminalSession(pane, false).apply { close("Machine or connection changed. Return to sessions.") }
+        }
+        if (writable && (pane.terminalId.isNullOrBlank() || controlEpoch != epoch)) {
+            return TerminalSession(pane, false).apply { close("Control requires a new confirmation.") }
         }
         val previous = terminal
         previous?.close("Detached")
-        val next = TerminalSession(pane, writable)
+        val next = TerminalSession(pane, writable, discardOutput)
         terminal = next
         val expected = epoch
+        val machine = _selection.value
+        val timeout = if (pane.machineId == LOCAL_MACHINE_ID) 12_000L else 30_000L
         scope.launch {
             terminalMutex.withLock {
                 try {
-                    previous?.claimClose()?.let { rpc("terminal.close", JSONObject().put("stream_id", it), expected) }
+                    previous?.claimClose()?.let { rpc("terminal.close", JSONObject().put("stream_id", it), expected,
+                        timeoutMs = if (previous.pane.machineId == LOCAL_MACHINE_ID) 12_000 else 30_000) }
                     if (next.stopped) return@withLock
                     val params = JSONObject().put("pane_id", pane.id)
                         .put("mode", if (writable) "control" else "observe")
                         .put("cols", cols.coerceIn(20, 300)).put("rows", rows.coerceIn(5, 120))
+                        .routeTo(pane.machineId)
                     pane.terminalId?.let { params.put("terminal_id", it) }
-                    val result = rpc("terminal.open", params, expected)
+                    val result = rpc("terminal.open", params, expected, machine)
                     val id = result.getString("stream_id")
                     require(id.length in 1..128)
-                    if (next.stopped) rpc("terminal.close", JSONObject().put("stream_id", id), expected)
+                    if (next.stopped) rpc("terminal.close", JSONObject().put("stream_id", id), expected, timeoutMs = timeout)
                     else next.bind(id)
+                } catch (_: StaleSelection) {
+                    next.close("Machine changed. Return to sessions.")
                 } catch (_: RpcException) {
-                    next.close("Terminal could not be opened. Refresh and try again.")
+                    next.close(if (pane.machineId == LOCAL_MACHINE_ID) "Terminal could not be opened. Refresh and try again."
+                        else "Remote terminal unavailable. Check SSH authentication on the Host.")
                 } catch (_: Exception) {
                     next.close("Terminal operation was not confirmed. Reconnect and try again.")
                     synchronized(this@RelayConnection) { if (expected == epoch && step == Step.ACTIVE) fail("Terminal operation unconfirmed") }
@@ -459,7 +597,8 @@ internal class RelayConnection(
         val expected = epoch
         scope.launch {
             terminalMutex.withLock {
-                try { rpc("terminal.close", JSONObject().put("stream_id", id), expected) }
+                try { rpc("terminal.close", JSONObject().put("stream_id", id), expected,
+                    timeoutMs = if (s.pane.machineId == LOCAL_MACHINE_ID) 12_000 else 30_000) }
                 catch (_: Exception) {
                     // Drop the socket rather than risk leaving a remote control stream behind.
                     synchronized(this@RelayConnection) { if (expected == epoch && step == Step.ACTIVE) fail("Terminal detached") }
@@ -471,7 +610,7 @@ internal class RelayConnection(
     @Synchronized
     fun input(s: TerminalSession, data: ByteArray) {
         val id = s.streamId ?: return
-        if (s !== terminal || s.stopped || !s.writable || data.isEmpty()) return
+        if (s !== terminal || s.stopped || !s.writable || data.isEmpty() || !currentPane(s.pane)) return
         if (data.size > 4096) { s.report("Input not sent: maximum is 4096 bytes."); return }
         terminalRequest(s, "terminal.input", JSONObject().put("stream_id", id).put("data", b64(data)))
     }
@@ -479,7 +618,7 @@ internal class RelayConnection(
     @Synchronized
     fun resize(s: TerminalSession, cols: Int, rows: Int) {
         val id = s.streamId ?: return
-        if (s !== terminal || s.stopped || !s.writable) return
+        if (s !== terminal || s.stopped || !s.writable || !currentPane(s.pane)) return
         terminalRequest(s, "terminal.resize", JSONObject().put("stream_id", id)
             .put("cols", cols.coerceIn(20, 300)).put("rows", rows.coerceIn(5, 120)))
     }
@@ -487,7 +626,7 @@ internal class RelayConnection(
     private fun terminalRequest(s: TerminalSession, method: String, params: JSONObject) {
         val request = try { begin(method, params) } catch (_: Exception) { s.report("Input not sent"); return }
         scope.launch {
-            try { awaitRequest(request) }
+            try { awaitRequest(request, if (s.pane.machineId == LOCAL_MACHINE_ID) 12_000 else 30_000) }
             catch (_: Exception) { s.report("Operation not confirmed. Check the terminal before retrying.") }
             // Never replay requests automatically.
         }
@@ -511,6 +650,9 @@ internal class RelayConnection(
         dirty = false
         refreshJob?.cancel()
         refreshJob = null
+        directoryJob?.cancel()
+        directoryJob = null
+        _snapshot.value = _snapshot.value.copy(loading = false)
     }
 
     private fun fail(message: String, block: Boolean = false) {

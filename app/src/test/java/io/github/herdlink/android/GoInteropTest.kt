@@ -69,25 +69,44 @@ class GoInteropTest {
             println("Interop: authenticated and snapshot loaded")
             assertEquals(LinkPhase.ONLINE, connection.state.value.phase)
             assertNull(saved.take().pairingToken)
-            val pane = connection.snapshot.value.panes.single()
-            assertEquals("term_abc", pane.terminalId)
+            val localPane = connection.snapshot.value.panes.single()
+            assertEquals("term_abc", localPane.terminalId)
+            val federation = System.getenv("HERDLINK_INTEROP_FEDERATION") == "1"
+            val pane = if (federation) {
+                connection.refreshMachines()
+                withTimeout(12_000) { while (!connection.directory.value.loaded) delay(30) }
+                assertTrue(connection.directory.value.shared)
+                val id = "ab".repeat(16)
+                assertTrue(connection.directory.value.machines.any { it.id == id })
+                connection.selectMachine(id)
+                withTimeout(30_000) { while (!connection.snapshot.value.loaded || connection.snapshot.value.machineId != id) delay(30) }
+                val remote = connection.snapshot.value.panes.single()
+                assertEquals(localPane.id, remote.id)
+                assertEquals("term_remote", remote.terminalId)
+                assertNull(connection.grantControl(localPane))
+                assertTrue(connection.openTerminal(localPane, false, 60, 20).stopped)
+                assertTrue(connection.readPaneText(remote).contains("Remote fixture history"))
+                println("Interop: selected saved remote, scoped colliding pane and recent text")
+                remote
+            } else localPane
             val observer = connection.openTerminal(pane, false, 60, 20)
-            expect(observer, "Hello")
+            expect(observer, if (federation) "Remote terminal" else "Hello")
             println("Interop: observe received ANSI frame")
-            val controller = connection.openTerminal(pane, true, 60, 20)
-            expect(controller, "Hello")
+            val controller = connection.openTerminal(pane, true, 60, 20, controlEpoch = connection.grantControl(pane))
+            expect(controller, if (federation) "Remote terminal" else "Hello")
             connection.input(controller, "herdlink-interop\r".toByteArray())
-            expect(controller, "input ok")
+            expect(controller, if (federation) "remote input ok" else "input ok")
             println("Interop: controlled synthetic terminal")
             connection.stopTerminal(controller)
             // Reconnect with the existing device identity, without one-time pairing token.
             connection.pause()
             connection.start()
             try {
-                withTimeout(12_000) { while (connection.state.value.phase != LinkPhase.ONLINE || connection.state.value.snapshotRttMs == null) delay(30) }
+                withTimeout(30_000) { while (connection.state.value.phase != LinkPhase.ONLINE || connection.state.value.snapshotRttMs == null) delay(30) }
             } catch (e: Exception) {
                 throw AssertionError("Reconnect timeout: " + connection.state.value, e)
             }
+            if (federation) assertEquals("ab".repeat(16), connection.snapshot.value.machineId)
             println("Interop: reauthenticated without pairing token")
         } finally {
             connection.close()
