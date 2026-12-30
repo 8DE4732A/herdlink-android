@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -26,6 +27,7 @@ internal class TerminalView(
     private val pane: Pane,
     private val writable: Boolean,
     private val onSession: (TerminalSession) -> Unit,
+    private val onDisplay: (Boolean) -> Unit,
     private val onError: (String) -> Unit,
 ) : WebView(context) {
     private val origin = "https://appassets.androidplatform.net"
@@ -37,6 +39,8 @@ internal class TerminalView(
     private var session: TerminalSession? = null
     private var destroyed = false
     private var waiting = false
+    private var awaitingSince = 0L
+    private var displayFailed = false
     private var ready = false
 
     private val pump = object : Runnable {
@@ -44,17 +48,24 @@ internal class TerminalView(
             // Once this stream is closed (including when the app goes to the
             // background), stop polling entirely. Reopen creates a new view.
             val active = session ?: return
-            if (destroyed || active.stopped || !ready) return
+            if (destroyed || active.stopped || !ready || displayFailed) return
+            if (waiting && SystemClock.elapsedRealtime() - awaitingSince > 3000L) {
+                failDisplay("Live terminal display stopped responding.")
+                return
+            }
             var interval = 50L
             if (!waiting) {
-                active.drain()?.let { bytes ->
+                active.drainFrame()?.let { frame ->
                     waiting = true
+                    awaitingSince = SystemClock.elapsedRealtime()
                     interval = 16L
                     // Only base64, never terminal text as executable JavaScript.
-                    evaluateJavascript("window.receiveOutput(${JSONObject.quote(b64(bytes))})", null)
+                    evaluateJavascript("window.receiveOutput(${JSONObject.quote(b64(frame.data))},${frame.width},${frame.height})") { result ->
+                        if (result != "true" && !destroyed) failDisplay("Live terminal rendering failed.")
+                    }
                 }
             }
-            if (!destroyed && !active.stopped) handler.postDelayed(this, interval)
+            if (!destroyed && !active.stopped && !displayFailed) handler.postDelayed(this, interval)
         }
     }
 
@@ -100,6 +111,7 @@ internal class TerminalView(
                 }
             }
             loadUrl("$origin/assets/terminal/index.html")
+            handler.postDelayed({ if (!ready && !destroyed) failDisplay("Terminal renderer did not initialize.") }, 6000L)
         }
     }
 
@@ -107,14 +119,23 @@ internal class TerminalView(
         when (message.optString("type")) {
             "ready" -> if (!ready) {
                 ready = true
+                val cols = message.optInt("cols", 80).coerceIn(20, 300)
+                val rows = message.optInt("rows", 24).coerceIn(5, 120)
+                // Observation does not resize the desktop PTY. Capture a broad
+                // viewport to avoid clipping a prompt below the phone's height.
                 val s = connection.openTerminal(pane, writable,
-                    message.optInt("cols", 80), message.optInt("rows", 24))
+                    if (writable) cols else cols.coerceAtLeast(120),
+                    if (writable) rows else rows.coerceAtLeast(60))
                 session = s
                 onSession(s)
                 evaluateJavascript("window.setWritable($writable)", null)
                 handler.post(pump)
             }
-            "ack" -> waiting = false
+            "ack" -> {
+                waiting = false
+                onDisplay(message.optBoolean("visible"))
+            }
+            "display.error" -> failDisplay("Live terminal rendering failed.")
             "input" -> if (writable) session?.let {
                 connection.input(it, message.optString("data").toByteArray(Charsets.UTF_8))
             }
@@ -122,6 +143,14 @@ internal class TerminalView(
                 connection.resize(it, message.optInt("cols", 80), message.optInt("rows", 24))
             }
         }
+    }
+
+    private fun failDisplay(message: String) {
+        if (destroyed || displayFailed) return
+        displayFailed = true
+        handler.removeCallbacks(pump)
+        session?.let { connection.stopTerminal(it, message) }
+        onError(message)
     }
 
     fun dispose() {

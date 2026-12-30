@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -36,6 +38,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -46,10 +49,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.journeyapps.barcodescanner.ScanContract
@@ -291,7 +298,43 @@ private fun TerminalScreen(connection: RelayConnection, pane: Pane, onBack: () -
     var renderVersion by remember { mutableIntStateOf(0) }
     var current by remember(renderVersion) { mutableStateOf<TerminalSession?>(null) }
     var error by remember(renderVersion) { mutableStateOf<String?>(null) }
+    var textMode by remember(pane.id) { mutableStateOf(false) }
+    var autoFallbackUsed by remember(pane.id) { mutableStateOf(false) }
+    var hasVisibleOutput by remember(renderVersion) { mutableStateOf(false) }
+    var renderedChunks by remember(renderVersion) { mutableIntStateOf(0) }
+    var textSnapshot by remember(pane.id) { mutableStateOf("") }
+    var textStatus by remember(pane.id) { mutableStateOf("Loading recent terminal text…") }
     val status = current?.status?.collectAsStateWithLifecycle()?.value ?: "Opening terminal…"
+    // A successfully opened ANSI stream may still return a cropped blank frame,
+    // or WebView may not draw it. Never leave the user staring at an empty pane.
+    LaunchedEffect(renderVersion, status, error, textMode, writable, state.phase) {
+        if (!textMode && !writable && !autoFallbackUsed && state.phase == LinkPhase.ONLINE &&
+            (status == "Read only" || error != null || current?.stopped == true)) {
+            if (error == null && current?.stopped != true) delay(3500)
+            if (!hasVisibleOutput || error != null || current?.stopped == true) {
+                autoFallbackUsed = true
+                textMode = true
+            }
+        }
+    }
+    LaunchedEffect(textMode, state.phase, pane.id) {
+        if (textMode && state.phase == LinkPhase.ONLINE) {
+            textStatus = "Loading recent terminal text…"
+            while (true) {
+                try {
+                    textSnapshot = connection.readPaneText(pane)
+                    textStatus = if (textSnapshot.isBlank()) "No terminal text yet · refreshing" else "Recent text · auto-refresh"
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { textStatus = "Text unavailable · retrying" }
+                delay(2000)
+            }
+        } else if (textMode) {
+            textSnapshot = ""
+            textStatus = "Waiting for connection"
+        } else {
+            textSnapshot = ""
+        }
+    }
     val canInput = writable && current?.stopped == false && current?.streamId != null &&
         state.phase == LinkPhase.ONLINE
     Column(Modifier.fillMaxSize()) {
@@ -303,14 +346,19 @@ private fun TerminalScreen(connection: RelayConnection, pane: Pane, onBack: () -
                     if (writable) Color(0xFFFFCD86) else MaterialTheme.colorScheme.primary,
                     style = MaterialTheme.typography.labelMedium)
             }
-            OutlinedButton(enabled = state.phase == LinkPhase.ONLINE && (writable || pane.terminalId != null), onClick = {
+            OutlinedButton(enabled = !textMode && state.phase == LinkPhase.ONLINE && (writable || pane.terminalId != null), onClick = {
                 if (writable) { writable = false; renderVersion++ }
                 else confirm = true
             }) { Text(if (writable) "Release" else "Take control") }
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(error ?: status, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
-            if (current?.stopped == true || error != null) {
+            Text(if (textMode) textStatus else error ?: if (status == "Read only" || status == "Control") "$status · $renderedChunks chunks" else status, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
+            TextButton(enabled = !writable, onClick = {
+                autoFallbackUsed = true
+                if (textMode) { textMode = false; renderVersion++ }
+                else textMode = true
+            }) { Text(if (textMode) "Live view" else "Text view") }
+            if (!textMode && (current?.stopped == true || error != null)) {
                 TextButton(enabled = state.phase == LinkPhase.ONLINE, onClick = {
                     // After reconnect, control must always be explicitly requested again.
                     writable = false
@@ -319,11 +367,22 @@ private fun TerminalScreen(connection: RelayConnection, pane: Pane, onBack: () -
             }
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            key(renderVersion) {
-                AndroidView(factory = { context ->
-                    TerminalView(context, connection, pane, writable,
-                        onSession = { current = it }, onError = { error = it })
-                }, modifier = Modifier.fillMaxSize(), onRelease = { it.dispose() })
+            if (textMode) {
+                Column(Modifier.fillMaxSize().padding(12.dp).verticalScroll(rememberScrollState())) {
+                    Text("Read only · recent output (not an interactive terminal) · live chunks: $renderedChunks", style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary)
+                    SelectionContainer {
+                        Text(textSnapshot.ifBlank { textStatus }, modifier = Modifier.padding(top = 8.dp),
+                            fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 16.sp)
+                    }
+                }
+            } else {
+                key(renderVersion) {
+                    AndroidView(factory = { context ->
+                        TerminalView(context, connection, pane, writable,
+                            onSession = { current = it }, onDisplay = { renderedChunks++; if (it) hasVisibleOutput = true }, onError = { error = it })
+                    }, modifier = Modifier.fillMaxSize(), onRelease = { it.dispose() })
+                }
             }
         }
         var text by remember { mutableStateOf("") }

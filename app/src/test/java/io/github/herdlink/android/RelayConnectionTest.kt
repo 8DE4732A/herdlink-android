@@ -106,13 +106,22 @@ class RelayConnectionTest {
                                     "snapshot" -> result = JSONObject("""{"type":"session_snapshot","snapshot":{
                                         "workspaces":[{"workspace_id":"w","label":"Project"}],
                                         "panes":[{"pane_id":"p","terminal_id":"t","workspace_id":"w","agent_status":"blocked"}]}}""")
+                                    "pane.read" -> {
+                                        val params = j.getJSONObject("params")
+                                        assertEquals("p", params.getString("pane_id"))
+                                        assertEquals("t", params.getString("terminal_id"))
+                                        assertEquals("recent", params.getString("source"))
+                                        assertEquals(60, params.getInt("lines"))
+                                        result = JSONObject().put("type", "pane_read").put("read", JSONObject().put("text", "HERDLINK_TEST"))
+                                    }
                                     "terminal.open" -> {
                                         val mode = j.getJSONObject("params").getString("mode")
                                         val stream = "stream-$mode"
                                         result.put("stream_id", stream)
                                         // Deliberately arrive before open response, to exercise buffering.
                                         send(webSocket, JSONObject().put("type", "terminal.output")
-                                            .put("stream_id", stream).put("data", b64("\u001b[31mhello".toByteArray())))
+                                            .put("stream_id", stream).put("data", b64("\u001b[31mhello".toByteArray()))
+                                            .put("width", 120).put("height", 60).put("full", true))
                                     }
                                 }
                                 send(webSocket, response.put("result", result))
@@ -146,7 +155,10 @@ class RelayConnectionTest {
             val read = connection.openTerminal(p, false, 60, 20)
             withTimeout(5_000) { while (read.streamId == null) delay(20) }
             connection.input(read, "blocked".toByteArray()) // must not send
-            assertArrayEquals("\u001b[31mhello".toByteArray(), read.drain())
+            val output = read.drainFrame()!!
+            assertArrayEquals("\u001b[31mhello".toByteArray(), output.data)
+            assertEquals(120, output.width); assertEquals(60, output.height); assertTrue(output.full)
+            assertEquals("HERDLINK_TEST", connection.readPaneText(p))
             val control = connection.openTerminal(p, true, 60, 20)
             withTimeout(5_000) { while (control.streamId == null) delay(20) }
             connection.input(control, ByteArray(4097)) // must not send or split

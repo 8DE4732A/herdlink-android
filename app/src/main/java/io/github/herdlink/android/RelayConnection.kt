@@ -28,8 +28,10 @@ import kotlin.random.Random
 internal enum class LinkPhase { OFFLINE, CONNECTING, ONLINE, BLOCKED }
 internal data class LinkState(val phase: LinkPhase, val message: String = "", val snapshotRttMs: Long? = null)
 
+internal data class TerminalOutput(val data: ByteArray, val width: Int, val height: Int, val full: Boolean)
+
 internal class TerminalSession(val pane: Pane, val writable: Boolean) {
-    private data class Output(val streamId: String, val data: ByteArray)
+    private data class Output(val streamId: String, val frame: TerminalOutput)
     private val chunks = ArrayDeque<Output>()
     private var bytes = 0
     private var closeClaimed = false
@@ -54,26 +56,27 @@ internal class TerminalSession(val pane: Pane, val writable: Boolean) {
         val iterator = chunks.iterator()
         while (iterator.hasNext()) {
             val entry = iterator.next()
-            if (entry.streamId != id) { bytes -= entry.data.size; iterator.remove() }
+            if (entry.streamId != id) { bytes -= entry.frame.data.size; iterator.remove() }
         }
         _status.value = if (writable) "Control" else "Read only"
     }
     @Synchronized
-    fun receive(id: String, data: ByteArray): Boolean {
+    fun receive(id: String, data: ByteArray, width: Int = 0, height: Int = 0, full: Boolean = false): Boolean {
         if (stopped || (streamId != null && streamId != id)) return true
         if (bytes + data.size > 512 * 1024 || chunks.size >= 256) return false
-        chunks.addLast(Output(id, data))
+        chunks.addLast(Output(id, TerminalOutput(data, width, height, full)))
         bytes += data.size
         return true
     }
     /** Only return bytes when the stream id has been confirmed by its open response. */
     @Synchronized
-    fun drain(): ByteArray? {
+    fun drainFrame(): TerminalOutput? {
         if (stopped || streamId == null || chunks.isEmpty()) return null
         val entry = chunks.removeFirst()
-        bytes -= entry.data.size
-        return entry.data
+        bytes -= entry.frame.data.size
+        return entry.frame
     }
+    fun drain(): ByteArray? = drainFrame()?.data
     @Synchronized
     fun close(message: String) {
         stopped = true
@@ -321,7 +324,7 @@ internal class RelayConnection(
                 val streamId = m.getString("stream_id")
                 val s = terminal ?: return
                 val data = unb64(m.getString("data"))
-                if (!s.receive(streamId, data)) {
+                if (!s.receive(streamId, data, m.optInt("width"), m.optInt("height"), m.optBoolean("full"))) {
                     stopTerminal(s, "Output buffer exceeded. Reopen terminal.")
                 }
             }
@@ -358,6 +361,20 @@ internal class RelayConnection(
             check(expectedEpoch == null || expectedEpoch == epoch) { "Connection changed" }
             begin(method, params)
         })
+
+    /** Read-only, bounded fallback using the existing Herdr API, independent of ANSI/WebView. */
+    suspend fun readPaneText(pane: Pane): String {
+        suspend fun read(lines: Int): String {
+            val params = JSONObject().put("pane_id", pane.id).put("source", "recent").put("lines", lines)
+            pane.terminalId?.let { params.put("terminal_id", it) }
+            val result = rpc("pane.read", params)
+            return (result.optJSONObject("read") ?: result).getString("text")
+        }
+        return try { read(60) } catch (e: RpcException) {
+            if (e.code != "too_large") throw e
+            read(20)
+        }
+    }
 
     @Synchronized
     fun refresh() = invalidateSnapshot()
