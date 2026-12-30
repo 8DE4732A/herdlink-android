@@ -33,6 +33,24 @@ gradle --no-daemon testDebugUnitTest lintDebug assembleDebug
 
 The APK is at `app/build/outputs/apk/debug/app-debug.apk`. CI uploads the APK and SHA256SUMS on the main branch, feature branches and pull requests. The pinned npm package is copied into generated local assets during Gradle build. No JavaScript is downloaded or executed from the network at runtime. Android unit tests cover pairing validation, pinned Noise handshake, authenticated transport, replay rejection, snapshot ordering and bounded terminal streams, including a TLS mock relay that checks explicit control.
 
+### Optional real Go relay interoperability test
+
+The companion Host/Relay repository provides `TestInteropServer`, an opt-in TLS fixture with a synthetic Herdr socket and terminal (it never opens your actual sessions). Warm the Android unit test build before starting the short-lived fixture:
+
+```sh
+# From the Android repository, with ../herdlink checked out
+gradle --no-daemon testDebugUnitTest
+export HERDLINK_INTEROP_DIR="$(mktemp -d)"
+(cd ../herdlink && go test -v -run '^TestInteropServer$' -timeout=3m) &
+fixture_pid=$!
+gradle --no-daemon testDebugUnitTest --tests '*GoInteropTest' --rerun-tasks
+wait "$fixture_pid"
+rm -rf "$HERDLINK_INTEROP_DIR"
+unset HERDLINK_INTEROP_DIR
+```
+
+Run both peers in the same local network namespace. This test uses the fixture's ephemeral pairing data and test certificate, checks authenticated TLS/Noise connection, authoritative snapshot, ANSI observe, explicit control and input, and reconnection without the one-time pairing token. A physical Android device is still required to verify camera, Android Keystore, WebView rendering and mobile network lifecycle.
+
 ## Protocol v1
 
 See [HerdLink's protocol documentation](https://github.com/8DE4732A/herdlink). Phone connects to the relay's `/v1/client?host_id=...` using an admission Bearer token, waits for the ready frame, performs Noise XX (Curve25519/ChaChaPoly/SHA-256, pinned responder), and transmits only Noise ciphertext thereafter. A fresh device pairs using a short-lived token inside the encrypted channel. The phone uses `snapshot`, `terminal.open`, `terminal.input`, `terminal.resize`, and `terminal.close` RPCs. No mutating call is retried automatically.
