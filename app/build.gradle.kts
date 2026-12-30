@@ -10,8 +10,8 @@ android {
         applicationId = "io.github.herdlink.android"
         minSdk = 26
         targetSdk = 34
-        versionCode = 6
-        versionName = "0.1.0-dev.6"
+        versionCode = 7
+        versionName = "0.1.0-dev.7"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures { compose = true }

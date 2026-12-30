@@ -26,15 +26,57 @@ jobs:
           gradle-version: '8.9'
       - run: npm ci --ignore-scripts
       - run: node --test tests/terminal-*.test.cjs
-      - run: gradle --no-daemon --stacktrace testDebugUnitTest lintDebug assembleDebug
-      - name: Package APK and checksum
+      - run: gradle --no-daemon --stacktrace testDebugUnitTest lintDebug assembleDebug assembleRelease
+      - run: bash tests/setup-signing-test.sh
+      - name: Signing smoke (disposable key, never distributed)
+        run: bash tests/signing-smoke.sh app/build/outputs/apk/release/app-release-unsigned.apk
+      - name: Package debug APK and checksum
         run: |
           mkdir -p dist
           cp app/build/outputs/apk/debug/app-debug.apk dist/herdlink-android-debug.apk
           (cd dist && sha256sum herdlink-android-debug.apk > SHA256SUMS)
       - uses: actions/upload-artifact@v4
+        if: "!(github.repository == '8DE4732A/herdlink-android' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feature/mvp') && vars.HERDLINK_ANDROID_CERT_SHA256 != '')"
         with:
           name: herdlink-android-debug
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+  signed-apk:
+    # No signing on PRs, arbitrary feature branches, or fork repositories.
+    # The public certificate pin is configured once by the repository owner.
+    if: github.repository == '8DE4732A/herdlink-android' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feature/mvp') && vars.HERDLINK_ANDROID_CERT_SHA256 != ''
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - run: npm ci --ignore-scripts
+      - run: gradle --no-daemon --stacktrace assembleRelease
+      - name: Sign and verify release APK
+        env:
+          HERDLINK_ANDROID_KEYSTORE_B64: ${{ secrets.HERDLINK_ANDROID_KEYSTORE_B64 }}
+          HERDLINK_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.HERDLINK_ANDROID_KEYSTORE_PASSWORD }}
+          HERDLINK_ANDROID_CERT_SHA256: ${{ vars.HERDLINK_ANDROID_CERT_SHA256 }}
+        run: |
+          bash scripts/sign-android-apk.sh app/build/outputs/apk/release/app-release-unsigned.apk dist/herdlink-android.apk
+          (cd dist && sha256sum herdlink-android.apk > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: herdlink-android-signed
           path: dist/*
           if-no-files-found: error
           retention-days: 14

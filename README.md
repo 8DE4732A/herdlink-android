@@ -68,3 +68,52 @@ The app bounds accepted message lengths and internal request/output queues; OkHt
 ## License
 
 GPL-3.0; see LICENSE. Third-party terminal/crypto dependencies retain their licenses; see THIRD_PARTY_NOTICES.md.
+
+
+## Stable APK signing (repository owner)
+
+A debug APK is signed by a runner-local debug key and is for testing only.
+To get a stable, non-debuggable release APK that can be upgraded in place,
+configure the repository's signing credentials once **on your own computer**.
+Install GitHub CLI and a JDK (17 or newer), authenticate `gh auth login` if needed,
+then from this checkout run:
+
+```sh
+bash scripts/setup-android-signing.sh
+```
+
+The script creates a long-lived PKCS#12 signing key and random password under
+`~/.config/herdlink/android-signing/`, or reuses your existing matching key.
+It uploads the keystore (base64) and password to GitHub Actions Secrets with
+`gh secret set` via stdin and records the public SHA-256 certificate fingerprint
+as an Actions variable:
+
+- Secret: `HERDLINK_ANDROID_KEYSTORE_B64`
+- Secret: `HERDLINK_ANDROID_KEYSTORE_PASSWORD`
+- Variable: `HERDLINK_ANDROID_CERT_SHA256` (public certificate pin)
+
+Keep an encrypted backup of **both** local files outside Git and do not share
+the private key or password in chat, issue comments, or build artifacts. If the
+original key disappears, restore the backup rather than generating a new key.
+The setup script refuses to replace a pinned certificate and is safe to rerun
+with the same backup. If both secrets already exist but one value is incorrect,
+delete the incorrect secret in repository Settings and rerun using the original
+local files.
+
+After configuration, a new push to `main` or `feature/mvp` in this repository
+produces the **herdlink-android-signed** Actions artifact. It contains
+`herdlink-android.apk`, `SHA256SUMS`, and the public `SIGNING_CERT_SHA256.txt`.
+The signing job runs only after regular CI passes and refuses a mismatched
+certificate. PRs and forks do not use signing credentials; debug artifacts
+remain for testing. Do not run untrusted Actions workflows with repository
+signing secrets available. Use the signed APK for normal installs going forward.
+The first transition from an old ephemeral debug certificate requires uninstalling
+that old APK once (this removes the old local pairing/configuration); re-pair
+after installing the signed APK. Subsequent versions signed by the same
+certificate and having the same application ID / non-decreasing version code
+can be installed over the existing app without losing pairing.
+
+The normal CI build tests the identical APK signer twice with a disposable key
+and checks rejection of a mismatched certificate; neither fixture key nor
+fixture APK is ever uploaded. Production credentials are exposed only to the
+final signing step, not to Gradle, and temporary keystore files are deleted.
