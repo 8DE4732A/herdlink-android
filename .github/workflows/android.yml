@@ -28,6 +28,7 @@ jobs:
       - run: node --test tests/terminal-*.test.cjs
       - run: gradle --no-daemon --stacktrace testDebugUnitTest lintDebug assembleDebug assembleRelease
       - run: bash tests/setup-signing-test.sh
+      - run: bash tests/release-ref-test.sh
       - name: Signing smoke (disposable key, never distributed)
         run: bash tests/signing-smoke.sh app/build/outputs/apk/release/app-release-unsigned.apk
       - name: Package debug APK and checksum

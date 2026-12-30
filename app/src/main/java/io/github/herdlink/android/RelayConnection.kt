@@ -46,13 +46,15 @@ internal class TerminalSession(val pane: Pane, val writable: Boolean, private va
     val status = _status.asStateFlow()
 
     @Synchronized
-    fun bind(id: String) {
-        if (stopped) return
+    fun bind(id: String): Boolean {
+        // Atomic with close(): if cancellation won before the response arrived,
+        // the caller must close the returned orphan stream on the host.
+        if (stopped) return false
         streamId = id
         if (id in earlyClosed) {
             closeClaimed = true
             close("Terminal detached")
-            return
+            return true // host already closed this stream
         }
         earlyClosed.clear()
         val iterator = chunks.iterator()
@@ -61,6 +63,7 @@ internal class TerminalSession(val pane: Pane, val writable: Boolean, private va
             if (entry.streamId != id) { bytes -= entry.frame.data.size; iterator.remove() }
         }
         _status.value = if (writable) "Control" else "Read only"
+        return true
     }
     @Synchronized
     fun receive(id: String, data: ByteArray, width: Int = 0, height: Int = 0, full: Boolean = false): Boolean {
@@ -562,8 +565,12 @@ internal class RelayConnection(
         scope.launch {
             terminalMutex.withLock {
                 try {
-                    previous?.claimClose()?.let { rpc("terminal.close", JSONObject().put("stream_id", it), expected,
-                        timeoutMs = if (previous.pane.machineId == LOCAL_MACHINE_ID) 12_000 else 30_000) }
+                    previous?.claimClose()?.let {
+                        if (!closeOrDisconnect(it, expected, if (previous.pane.machineId == LOCAL_MACHINE_ID) 12_000 else 30_000)) {
+                            next.close("Previous terminal release unconfirmed. Reconnect and try again.")
+                            return@withLock
+                        }
+                    }
                     if (next.stopped) return@withLock
                     val params = JSONObject().put("pane_id", pane.id)
                         .put("mode", if (writable) "control" else "observe")
@@ -573,8 +580,7 @@ internal class RelayConnection(
                     val result = rpc("terminal.open", params, expected, machine)
                     val id = result.getString("stream_id")
                     require(id.length in 1..128)
-                    if (next.stopped) rpc("terminal.close", JSONObject().put("stream_id", id), expected, timeoutMs = timeout)
-                    else next.bind(id)
+                    if (!next.bind(id)) closeOrDisconnect(id, expected, timeout)
                 } catch (_: StaleSelection) {
                     next.close("Machine changed. Return to sessions.")
                 } catch (_: RpcException) {
@@ -589,6 +595,18 @@ internal class RelayConnection(
         return next
     }
 
+    // Must run under terminalMutex. If the close cannot be confirmed, end
+    // the authenticated connection so the host releases all of its streams.
+    private suspend fun closeOrDisconnect(id: String, expected: Long, timeoutMs: Long): Boolean {
+        return try {
+            rpc("terminal.close", JSONObject().put("stream_id", id), expected, timeoutMs = timeoutMs)
+            true
+        } catch (_: Exception) {
+            synchronized(this) { if (expected == epoch && step == Step.ACTIVE) fail("Terminal release unconfirmed") }
+            false
+        }
+    }
+
     @Synchronized
     fun stopTerminal(s: TerminalSession, message: String = "Detached") {
         s.close(message)
@@ -597,12 +615,7 @@ internal class RelayConnection(
         val expected = epoch
         scope.launch {
             terminalMutex.withLock {
-                try { rpc("terminal.close", JSONObject().put("stream_id", id), expected,
-                    timeoutMs = if (s.pane.machineId == LOCAL_MACHINE_ID) 12_000 else 30_000) }
-                catch (_: Exception) {
-                    // Drop the socket rather than risk leaving a remote control stream behind.
-                    synchronized(this@RelayConnection) { if (expected == epoch && step == Step.ACTIVE) fail("Terminal detached") }
-                }
+                closeOrDisconnect(id, expected, if (s.pane.machineId == LOCAL_MACHINE_ID) 12_000 else 30_000)
             }
         }
     }

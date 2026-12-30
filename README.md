@@ -117,3 +117,24 @@ The normal CI build tests the identical APK signer twice with a disposable key
 and checks rejection of a mismatched certificate; neither fixture key nor
 fixture APK is ever uploaded. Production credentials are exposed only to the
 final signing step, not to Gradle, and temporary keystore files are deleted.
+
+
+## Publishing a release
+
+The first stable release, v0.1.0, is created by merging the initial release
+marker into `main`. For subsequent releases, update `versionCode` (increase it)
+and `versionName` in `app/build.gradle.kts`, merge the tested change to main,
+then push a matching version tag:
+
+```sh
+git switch main
+git pull --ff-only
+git tag v0.1.1
+git push origin v0.1.1
+```
+
+The [Android Release workflow](.github/workflows/release.yml) validates the
+tag against the app version and main ancestry, runs tests/lint, builds and
+signs the APK with the pinned certificate, verifies the assets, and publishes
+a GitHub Release without replacing an existing tag or release assets.
+Download production builds from [GitHub Releases](https://github.com/8DE4732A/herdlink-android/releases).

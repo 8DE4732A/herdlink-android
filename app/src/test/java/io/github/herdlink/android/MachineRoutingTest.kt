@@ -146,6 +146,27 @@ class MachineRoutingTest {
         }
     }
 
+    @Test fun releaseBeforeOpenResponseClosesTheLateHostStream() = runBlocking<Unit> {
+        Fixture().use { f ->
+            val c = f.connection
+            c.start()
+            await { c.snapshot.value.loaded }
+            val pane = c.snapshot.value.panes.single()
+            f.holdOpen.set(true)
+            val t = c.openTerminal(pane, true, 80, 24, c.grantControl(pane))
+            await { f.heldOpen != null }
+            c.stopTerminal(t, "Released while opening")
+            assertTrue(t.stopped)
+            assertNull(t.streamId)
+            f.releaseOpen()
+            await { f.requests.any { it.optString("method") == "terminal.close" } }
+            val closes = f.requests.filter { it.optString("method") == "terminal.close" }
+            assertEquals(1, closes.size)
+            assertEquals("stream-1", closes.single().getJSONObject("params").getString("stream_id"))
+            assertEquals(LinkPhase.ONLINE, c.state.value.phase)
+        }
+    }
+
     @Test fun nativeTextControlNeverRetainsAnsiFrames() {
         val p = Pane("p", "t", "title", "ws", "idle", null, remoteA, 3)
         val s = TerminalSession(p, true, discardOutput = true)
@@ -164,6 +185,8 @@ class MachineRoutingTest {
     private class Fixture(private val legacy: Boolean = false) : AutoCloseable {
         val shared = AtomicBoolean(true)
         val holdA = AtomicBoolean(false)
+        val holdOpen = AtomicBoolean(false)
+        @Volatile var heldOpen: Pair<JSONObject, String>? = null
         val failA = AtomicBoolean(false)
         val requests = CopyOnWriteArrayList<JSONObject>()
         @Volatile var held: JSONObject? = null
@@ -254,10 +277,16 @@ class MachineRoutingTest {
                     val id = "stream-${++streams}"
                     send(JSONObject().put("type","terminal.output").put("stream_id",id)
                         .put("data",b64("frame".toByteArray())))
+                    if (holdOpen.compareAndSet(true,false)) { heldOpen = msg to id; return }
                     result(msg,JSONObject().put("stream_id",id))
                 }
                 else -> result(msg,JSONObject())
             }
+        }
+        fun releaseOpen() {
+            val (request, id) = heldOpen ?: error("No held terminal open")
+            heldOpen = null
+            result(request,JSONObject().put("stream_id",id))
         }
         fun localSnapshotCount() = requests.count {
             it.getString("method") == "snapshot" && !it.getJSONObject("params").has("machine_id")

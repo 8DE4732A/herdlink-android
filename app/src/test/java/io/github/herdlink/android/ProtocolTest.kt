@@ -122,4 +122,26 @@ class ProtocolTest {
         s.close("Detached")
         assertTrue(s.stopped)
     }
+    @Test fun terminalBindReportsWhenCancellationWonAndNeverClaimsTwice() {
+        val pane = Pane("p", "term", "title", "workspace", "idle", null)
+        val canceled = TerminalSession(pane, true)
+        canceled.close("Released")
+        assertNull(canceled.claimClose())
+        assertFalse(canceled.bind("late"))
+        assertNull(canceled.streamId)
+        assertTrue(canceled.stopped)
+
+        val bound = TerminalSession(pane, true)
+        assertTrue(bound.bind("opened"))
+        bound.close("Released")
+        assertEquals("opened", bound.claimClose())
+        assertNull(bound.claimClose())
+
+        val alreadyClosed = TerminalSession(pane, true)
+        alreadyClosed.serverClosed("early")
+        assertTrue(alreadyClosed.bind("early"))
+        assertTrue(alreadyClosed.stopped)
+        assertNull(alreadyClosed.claimClose())
+    }
+
 }
