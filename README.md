@@ -1,0 +1,46 @@
+# HerdLink Android
+
+A lightweight companion for an **existing Herdr TUI session**, not another agent runtime. Run the [HerdLink Host and Relay](https://github.com/8DE4732A/herdlink) on your computer and VPS; this phone app connects through the relay with no SSH or inbound home-network port.
+
+## MVP
+
+- Multiple saved machines with online status, waiting/working counts, and session lists.
+- Pair with a one-time QR code or pasted `herdlink://pair?data=…` link from the trusted computer.
+- Real ANSI terminal rendered by locally bundled xterm.js; no remote web pages, no agent-specific transcript parsing.
+- Read-only by default; explicitly take and release terminal control. Input and resize go to the same remote terminal as Herdr, not a newly spawned shell.
+- Automatic foreground reconnection and session refresh. Closing/backgrounding the app disconnects and releases control. Reopen terminal in observe mode after disconnect; input is never automatically replayed.
+- Status, device identities and session payload are authenticated using the Noise XX protocol. A relay admission token authenticates connections at the TLS relay. The host static key from the pairing code is pinned before sending the phone identity. Paired-device credentials are stored in app-private AES-GCM ciphertext, using Android Keystore; one-time pairing tokens are never persisted.
+- No analytics, cloud account, file access, background service, or third-party push notification service.
+
+## Install / pair
+
+1. Install the debug APK from the CI run's `herdlink-android-debug` artifact (verify the SHA256SUMS entry). This is a test build; production signing/release distribution is not configured yet.
+2. Configure your VPS relay with a publicly trusted TLS certificate and start HerdLink on the computer. Enable remote access only on computers you trust.
+3. In HerdLink Android, tap **Pair host** and scan the fresh pairing QR or paste the complete link. Pairing links contain secrets: don't share or screenshot them.
+4. Open the machine's **Sessions** list and tap a pane. Use **Take control** only when you want to type into its live terminal. **Release** returns to observe mode.
+5. To revoke a lost phone, remove its trusted key on the host. **Forget** only deletes the phone's local credentials, not the host's authorization.
+
+Android 8.0+ (API 26) with a modern Android System WebView is required. Camera is optional; pasted links work without camera permission. Public relays require `wss://` with normal platform TLS verification; self-signed TLS is intentionally not bypassed.
+
+## Build / test
+
+Prerequisites: JDK 17, Gradle 8.9, Android SDK 35, Node.js 22/npm (build-time only).
+
+```sh
+npm ci --ignore-scripts
+gradle --no-daemon testDebugUnitTest lintDebug assembleDebug
+```
+
+The APK is at `app/build/outputs/apk/debug/app-debug.apk`. CI uploads the APK and SHA256SUMS on the main branch, feature branches and pull requests. The pinned npm package is copied into generated local assets during Gradle build. No JavaScript is downloaded or executed from the network at runtime. Android unit tests cover pairing validation, pinned Noise handshake, authenticated transport, replay rejection, snapshot ordering and bounded terminal streams, including a TLS mock relay that checks explicit control.
+
+## Protocol v1
+
+See [HerdLink's protocol documentation](https://github.com/8DE4732A/herdlink). Phone connects to the relay's `/v1/client?host_id=...` using an admission Bearer token, waits for the ready frame, performs Noise XX (Curve25519/ChaChaPoly/SHA-256, pinned responder), and transmits only Noise ciphertext thereafter. A fresh device pairs using a short-lived token inside the encrypted channel. The phone uses `snapshot`, `terminal.open`, `terminal.input`, `terminal.resize`, and `terminal.close` RPCs. No mutating call is retried automatically.
+
+## Limits
+
+This MVP targets foreground use with macOS/Linux Herdr servers exposing direct terminal sessions. It does not implement push notifications, file management, native agent conversation rendering, or remote starts of agents. Device UI/rendering, phone network transitions and real Herdr host integration require physical-device verification; CI exercises cryptographic and protocol logic on JVM.
+
+## License
+
+GPL-3.0; see LICENSE. Third-party terminal/crypto dependencies retain their licenses; see THIRD_PARTY_NOTICES.md.

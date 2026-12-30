@@ -1,0 +1,134 @@
+package io.github.herdlink.android
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.webkit.WebViewAssetLoader
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+
+/**
+ * One private, offline xterm instance. AndroidX's message bridge is scoped to our local HTTPS
+ * origin and main frame; network navigation/subresources and file access are prohibited.
+ */
+@SuppressLint("SetJavaScriptEnabled")
+internal class TerminalView(
+    context: Context,
+    private val connection: RelayConnection,
+    private val pane: Pane,
+    private val writable: Boolean,
+    private val onSession: (TerminalSession) -> Unit,
+    private val onError: (String) -> Unit,
+) : WebView(context) {
+    private val origin = "https://appassets.androidplatform.net"
+    private val files = setOf("index.html", "xterm.js", "xterm.css", "terminal.js", "terminal.css")
+    private val loader = WebViewAssetLoader.Builder()
+        .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(context))
+        .build()
+    private val handler = Handler(Looper.getMainLooper())
+    private var session: TerminalSession? = null
+    private var destroyed = false
+    private var waiting = false
+    private var ready = false
+
+    private val pump = object : Runnable {
+        override fun run() {
+            if (destroyed) return
+            if (!waiting && ready) {
+                session?.drain()?.let { bytes ->
+                    waiting = true
+                    // Only base64, never terminal text as executable JavaScript.
+                    evaluateJavascript("window.receiveOutput(${JSONObject.quote(b64(bytes))})", null)
+                }
+            }
+            if (!destroyed) handler.postDelayed(this, 16)
+        }
+    }
+
+    init {
+        settings.apply {
+            javaScriptEnabled = true
+            allowFileAccess = false
+            allowContentAccess = false
+            javaScriptCanOpenWindowsAutomatically = false
+            domStorageEnabled = false
+            setSupportMultipleWindows(false)
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            allowFileAccessFromFileURLs = false
+            allowUniversalAccessFromFileURLs = false
+        }
+        webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = true
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
+                val uri = request.url
+                val isLocal = uri.scheme == "https" && uri.host == "appassets.androidplatform.net" &&
+                    (uri.port == -1 || uri.port == 443) &&
+                    uri.query == null && uri.fragment == null &&
+                    uri.path?.removePrefix("/assets/terminal/") in files &&
+                    uri.path?.startsWith("/assets/terminal/") == true
+                if (isLocal) loader.shouldInterceptRequest(uri)?.let { return it }
+                return WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden",
+                    emptyMap(), ByteArrayInputStream(ByteArray(0)))
+            }
+        }
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            post { onError("Android System WebView is too old. Update it and reopen the terminal.") }
+        } else {
+            WebViewCompat.addWebMessageListener(this, "HerdLink", setOf(origin)) {
+                _, message, sourceOrigin, isMainFrame, _ ->
+                if (isMainFrame && sourceOrigin.scheme == "https" && sourceOrigin.host == "appassets.androidplatform.net" &&
+                    (sourceOrigin.port == -1 || sourceOrigin.port == 443) && !destroyed) {
+                    val data = message.data
+                    if (data != null && data.length <= 32_768) {
+                        try { handle(JSONObject(data)) } catch (_: Exception) {
+                            onError("Terminal display error")
+                        }
+                    }
+                }
+            }
+            loadUrl("$origin/assets/terminal/index.html")
+            handler.post(pump)
+        }
+    }
+
+    private fun handle(message: JSONObject) {
+        when (message.optString("type")) {
+            "ready" -> if (!ready) {
+                ready = true
+                val s = connection.openTerminal(pane, writable,
+                    message.optInt("cols", 80), message.optInt("rows", 24))
+                session = s
+                onSession(s)
+                evaluateJavascript("window.setWritable($writable)", null)
+            }
+            "ack" -> waiting = false
+            "input" -> if (writable) session?.let {
+                connection.input(it, message.optString("data").toByteArray(Charsets.UTF_8))
+            }
+            "resize" -> if (writable) session?.let {
+                connection.resize(it, message.optInt("cols", 80), message.optInt("rows", 24))
+            }
+        }
+    }
+
+    fun dispose() {
+        if (destroyed) return
+        destroyed = true
+        handler.removeCallbacksAndMessages(null)
+        session?.let { connection.stopTerminal(it) }
+        session = null
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.removeWebMessageListener(this, "HerdLink")
+        }
+        stopLoading()
+        destroy()
+    }
+}
