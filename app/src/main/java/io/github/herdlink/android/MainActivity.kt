@@ -188,7 +188,7 @@ private fun MachineCard(c: RelayConnection, onOpen: () -> Unit, onRemove: () -> 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(c.profile.hostName, modifier = Modifier.weight(1f),
                     style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(statusLabel(state.phase),
+                Text(statusLabel(state.phase) + (state.snapshotRttMs?.let { " · ${it} ms" } ?: ""),
                     color = if (state.phase == LinkPhase.ONLINE) MaterialTheme.colorScheme.primary
                     else if (state.phase == LinkPhase.BLOCKED) MaterialTheme.colorScheme.error
                     else Color(0xFFB7C2BF))
@@ -217,7 +217,7 @@ private fun MachineScreen(c: RelayConnection, onBack: () -> Unit, onPane: (Pane)
         TextButton(onClick = onBack) { Text("‹ Hosts") }
         Column(Modifier.weight(1f)) {
             Text(c.profile.hostName, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(statusLabel(state.phase))
+            Text(statusLabel(state.phase) + (state.snapshotRttMs?.let { " · ${it} ms" } ?: ""))
         }
         TextButton(onClick = { if (state.phase == LinkPhase.ONLINE) c.refresh() else c.reconnect() },
             enabled = state.phase != LinkPhase.BLOCKED) { Text("Refresh") }
@@ -278,7 +278,7 @@ private fun TerminalScreen(connection: RelayConnection, pane: Pane, onBack: () -
                     if (writable) Color(0xFFFFCD86) else MaterialTheme.colorScheme.primary,
                     style = MaterialTheme.typography.labelMedium)
             }
-            OutlinedButton(enabled = state.phase == LinkPhase.ONLINE, onClick = {
+            OutlinedButton(enabled = state.phase == LinkPhase.ONLINE && (writable || pane.terminalId != null), onClick = {
                 if (writable) { writable = false; renderVersion++ }
                 else confirm = true
             }) { Text(if (writable) "Release" else "Take control") }
@@ -315,7 +315,7 @@ private fun TerminalScreen(connection: RelayConnection, pane: Pane, onBack: () -
                 }
             }
             Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(value = text, onValueChange = { if (it.toByteArray().size <= 4096) text = it },
+                OutlinedTextField(value = text, onValueChange = { if (it.toByteArray().size <= 4095) text = it },
                     modifier = Modifier.weight(1f), label = { Text("Type into terminal") }, maxLines = 3,
                     enabled = canInput)
                 Spacer(Modifier.width(8.dp))

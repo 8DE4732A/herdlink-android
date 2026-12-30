@@ -4,17 +4,17 @@ A lightweight companion for an **existing Herdr TUI session**, not another agent
 
 ## MVP
 
-- Multiple saved machines with online status, waiting/working counts, and session lists.
+- Multiple saved machines with online status, snapshot round-trip latency, waiting/working counts, and session lists.
 - Pair with a one-time QR code or pasted `herdlink://pair?data=…` link from the trusted computer.
 - Real ANSI terminal rendered by locally bundled xterm.js; no remote web pages, no agent-specific transcript parsing.
-- Read-only by default; explicitly take and release terminal control. Input and resize go to the same remote terminal as Herdr, not a newly spawned shell.
+- Read-only by default; explicitly take and release terminal control. Input and resize go to the same remote terminal as Herdr, not a newly spawned shell. Each input request is limited to 4096 UTF-8 bytes and oversized input is rejected, never partly sent.
 - Automatic foreground reconnection and session refresh. Closing/backgrounding the app disconnects and releases control. Reopen terminal in observe mode after disconnect; input is never automatically replayed.
 - Status, device identities and session payload are authenticated using the Noise XX protocol. A relay admission token authenticates connections at the TLS relay. The host static key from the pairing code is pinned before sending the phone identity. Paired-device credentials are stored in app-private AES-GCM ciphertext, using Android Keystore; one-time pairing tokens are never persisted.
 - No analytics, cloud account, file access, background service, or third-party push notification service.
 
 ## Install / pair
 
-1. Install the debug APK from the CI run's `herdlink-android-debug` artifact (verify the SHA256SUMS entry). This is a test build; production signing/release distribution is not configured yet.
+1. Install the debug APK from the CI run's `herdlink-android-debug` artifact (verify the SHA256SUMS entry). This is a test build; production signing/release distribution is not configured yet. Debug builds from different CI runs can have different signing keys; upgrading may require uninstalling and pairing again.
 2. Configure your VPS relay with a publicly trusted TLS certificate and start HerdLink on the computer. Enable remote access only on computers you trust.
 3. In HerdLink Android, tap **Pair host** and scan the fresh pairing QR or paste the complete link. Pairing links contain secrets: don't share or screenshot them.
 4. Open the machine's **Sessions** list and tap a pane. Use **Take control** only when you want to type into its live terminal. **Release** returns to observe mode.

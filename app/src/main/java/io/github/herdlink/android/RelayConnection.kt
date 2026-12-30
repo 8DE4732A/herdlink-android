@@ -26,7 +26,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 internal enum class LinkPhase { OFFLINE, CONNECTING, ONLINE, BLOCKED }
-internal data class LinkState(val phase: LinkPhase, val message: String = "")
+internal data class LinkState(val phase: LinkPhase, val message: String = "", val snapshotRttMs: Long? = null)
 
 internal class TerminalSession(val pane: Pane, val writable: Boolean) {
     private data class Output(val streamId: String, val data: ByteArray)
@@ -337,9 +337,14 @@ internal class RelayConnection(
                     }
                     if (!should) break
                     delay(100)
+                    val started = System.nanoTime()
                     val result = rpc("snapshot", expectedEpoch = expected)
+                    val elapsed = (System.nanoTime() - started) / 1_000_000
                     synchronized(this@RelayConnection) {
-                        if (expected == epoch) _snapshot.value = SessionSnapshot.from(result)
+                        if (expected == epoch && step == Step.ACTIVE) {
+                            _snapshot.value = SessionSnapshot.from(result)
+                            _state.value = _state.value.copy(snapshotRttMs = elapsed)
+                        }
                     }
                 }
             } catch (_: Exception) {
@@ -357,6 +362,9 @@ internal class RelayConnection(
 
     @Synchronized
     fun openTerminal(pane: Pane, writable: Boolean, cols: Int, rows: Int): TerminalSession {
+        if (writable && pane.terminalId.isNullOrBlank()) {
+            return TerminalSession(pane, false).apply { close("Refresh sessions before taking control.") }
+        }
         val previous = terminal
         previous?.close("Detached")
         val next = TerminalSession(pane, writable)
@@ -408,7 +416,7 @@ internal class RelayConnection(
     fun input(s: TerminalSession, data: ByteArray) {
         val id = s.streamId ?: return
         if (s !== terminal || s.stopped || !s.writable || data.isEmpty()) return
-        if (data.size > 8192) { s.report("Input too large; send in smaller chunks."); return }
+        if (data.size > 4096) { s.report("Input not sent: maximum is 4096 bytes."); return }
         terminalRequest(s, "terminal.input", JSONObject().put("stream_id", id).put("data", b64(data)))
     }
 

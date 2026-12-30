@@ -119,6 +119,7 @@ class RelayConnectionTest {
             assertArrayEquals("\u001b[31mhello".toByteArray(), read.drain())
             val control = connection.openTerminal(p, true, 60, 20)
             withTimeout(5_000) { while (control.streamId == null) delay(20) }
+            connection.input(control, ByteArray(4097)) // must not send or split
             connection.input(control, "ok\r".toByteArray())
             withTimeout(5_000) { while (observed.none { it.optString("method") == "terminal.input" }) delay(20) }
             val input = observed.filter { it.optString("method") == "terminal.input" }.single()
