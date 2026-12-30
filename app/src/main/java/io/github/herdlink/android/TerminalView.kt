@@ -116,6 +116,7 @@ internal class TerminalView(
     }
 
     private fun handle(message: JSONObject) {
+        if (displayFailed || destroyed) return
         when (message.optString("type")) {
             "ready" -> if (!ready) {
                 ready = true
@@ -132,8 +133,10 @@ internal class TerminalView(
                 handler.post(pump)
             }
             "ack" -> {
-                waiting = false
-                onDisplay(message.optBoolean("visible"))
+                if (waiting) {
+                    waiting = false
+                    onDisplay(message.optBoolean("visible"))
+                }
             }
             "display.error" -> failDisplay("Live terminal rendering failed.")
             "input" -> if (writable) session?.let {

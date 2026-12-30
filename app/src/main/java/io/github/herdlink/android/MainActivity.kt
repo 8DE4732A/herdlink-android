@@ -56,9 +56,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 
@@ -317,16 +321,20 @@ private fun TerminalScreen(connection: RelayConnection, pane: Pane, onBack: () -
             }
         }
     }
-    LaunchedEffect(textMode, state.phase, pane.id) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(textMode, state.phase, pane.id, lifecycle) {
         if (textMode && state.phase == LinkPhase.ONLINE) {
-            textStatus = "Loading recent terminal text…"
-            while (true) {
-                try {
-                    textSnapshot = connection.readPaneText(pane)
-                    textStatus = if (textSnapshot.isBlank()) "No terminal text yet · refreshing" else "Recent text · auto-refresh"
-                } catch (e: CancellationException) { throw e }
-                catch (_: Exception) { textStatus = "Text unavailable · retrying" }
-                delay(2000)
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                textStatus = "Loading recent terminal text…"
+                while (true) {
+                    try {
+                        textSnapshot = connection.readPaneText(pane)
+                        textStatus = if (textSnapshot.isBlank()) "No terminal text yet · refreshing" else "Recent text · auto-refresh"
+                    } catch (_: TimeoutCancellationException) { textStatus = "Text request timed out · retrying" }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { textStatus = "Text unavailable · retrying" }
+                    delay(2000)
+                }
             }
         } else if (textMode) {
             textSnapshot = ""
