@@ -41,15 +41,20 @@ internal class TerminalView(
 
     private val pump = object : Runnable {
         override fun run() {
-            if (destroyed) return
-            if (!waiting && ready) {
-                session?.drain()?.let { bytes ->
+            // Once this stream is closed (including when the app goes to the
+            // background), stop polling entirely. Reopen creates a new view.
+            val active = session ?: return
+            if (destroyed || active.stopped || !ready) return
+            var interval = 50L
+            if (!waiting) {
+                active.drain()?.let { bytes ->
                     waiting = true
+                    interval = 16L
                     // Only base64, never terminal text as executable JavaScript.
                     evaluateJavascript("window.receiveOutput(${JSONObject.quote(b64(bytes))})", null)
                 }
             }
-            if (!destroyed) handler.postDelayed(this, 16)
+            if (!destroyed && !active.stopped) handler.postDelayed(this, interval)
         }
     }
 
@@ -95,7 +100,6 @@ internal class TerminalView(
                 }
             }
             loadUrl("$origin/assets/terminal/index.html")
-            handler.post(pump)
         }
     }
 
@@ -108,6 +112,7 @@ internal class TerminalView(
                 session = s
                 onSession(s)
                 evaluateJavascript("window.setWritable($writable)", null)
+                handler.post(pump)
             }
             "ack" -> waiting = false
             "input" -> if (writable) session?.let {
