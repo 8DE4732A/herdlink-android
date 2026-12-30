@@ -113,8 +113,9 @@ internal class RelayConnection(
 ) : AutoCloseable {
     @Volatile var profile = initial
         private set
-    private enum class Step { READY, SECOND, AUTH, ACTIVE }
-    private var step = Step.READY
+    private enum class Step { ADMISSION_CHALLENGE, ADMISSION_ACK, READY, SECOND, AUTH, ACTIVE }
+    private var step = Step.ADMISSION_CHALLENGE
+    private var clientNonce: String? = null
     private var socket: WebSocket? = null
     private var noise: NoiseInitiator? = null
     private var running = false
@@ -160,10 +161,11 @@ internal class RelayConnection(
     private fun connect() {
         if (!running || permanentBlock || socket != null) return
         _state.value = LinkState(LinkPhase.CONNECTING, "Connecting to relay")
-        step = Step.READY
+        step = Step.ADMISSION_CHALLENGE
         try {
-            val req = Request.Builder().url(profile.socketUrl())
-                .header("Authorization", "Bearer " + profile.relayToken).build()
+            // New nonce for each WebSocket, irrespective of the selected WS/WSS transport.
+            clientNonce = RelayAdmission.nonce()
+            val req = Request.Builder().url(profile.socketUrl()).build()
             socket = client.newWebSocket(req, listener)
             val ws = socket
             authTimeout?.cancel()
@@ -178,19 +180,41 @@ internal class RelayConnection(
         }
     }
     private val listener = object : WebSocketListener() {
+        override fun onOpen(webSocket: WebSocket, response: Response) = synchronized(this@RelayConnection) {
+            if (webSocket !== socket) return@synchronized
+            try {
+                check(step == Step.ADMISSION_CHALLENGE)
+                sendText(RelayAdmission.hello(checkNotNull(clientNonce)))
+            } catch (_: Exception) {
+                fail("Unable to begin relay authentication")
+            }
+        }
         override fun onMessage(webSocket: WebSocket, text: String) = synchronized(this@RelayConnection) {
             if (webSocket !== socket) return@synchronized
             try {
-                if (step != Step.READY || text.length > 1024 ||
-                    JSONObject(text).optString("type") != "ready") {
-                    fail("Unexpected relay response")
-                    return@synchronized
+                when (step) {
+                    Step.ADMISSION_CHALLENGE -> {
+                        val reply = RelayAdmission.responseToChallenge(text, profile, checkNotNull(clientNonce))
+                        step = Step.ADMISSION_ACK
+                        sendText(reply)
+                    }
+                    Step.ADMISSION_ACK -> {
+                        RelayAdmission.requireAck(text)
+                        clientNonce = null
+                        step = Step.READY
+                    }
+                    Step.READY -> {
+                        RelayAdmission.parse(text, "ready", setOf("type"))
+                        val priv = unb64(profile.privateKey)
+                        val initiator = try { NoiseInitiator(priv, unb64(profile.hostKey)) } finally { priv.fill(0) }
+                        noise = initiator
+                        step = Step.SECOND
+                        sendBytes(initiator.first())
+                    }
+                    else -> throw RelayAuthRejected()
                 }
-                val priv = unb64(profile.privateKey)
-                val initiator = try { NoiseInitiator(priv, unb64(profile.hostKey)) } finally { priv.fill(0) }
-                noise = initiator
-                step = Step.SECOND
-                sendBytes(initiator.first())
+            } catch (_: RelayAuthRejected) {
+                fail("Relay authentication or protocol rejected. Verify the current Relay and pairing code.", true)
             } catch (_: Exception) {
                 fail("Unable to establish secure connection")
             }
@@ -226,8 +250,10 @@ internal class RelayConnection(
                         invalidateSnapshot()
                     }
                     Step.ACTIVE -> dispatch(decrypt(bytes))
-                    Step.READY -> throw IllegalArgumentException()
+                    Step.ADMISSION_CHALLENGE, Step.ADMISSION_ACK, Step.READY -> throw RelayAuthRejected()
                 }
+            } catch (_: RelayAuthRejected) {
+                fail("Unexpected data before relay authentication. Pair using a current Relay.", true)
             } catch (_: PinMismatch) {
                 fail("Host identity changed. Remove and pair again on the host.", true)
             } catch (_: AuthRejected) {
@@ -237,10 +263,10 @@ internal class RelayConnection(
             }
         }
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-            synchronized(this@RelayConnection) { if (webSocket === socket) fail("Relay disconnected") }
+            synchronized(this@RelayConnection) { if (webSocket === socket) handleClosed(code) }
         }
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-            synchronized(this@RelayConnection) { if (webSocket === socket) fail("Relay disconnected") }
+            synchronized(this@RelayConnection) { if (webSocket === socket) handleClosed(code) }
         }
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             // Never propagate exception details, request headers, URL or relay body into the UI/logs.
@@ -251,6 +277,19 @@ internal class RelayConnection(
                 }
             }
         }
+    }
+
+    private fun handleClosed(code: Int) {
+        val rejected = code == 1008 && step in setOf(Step.ADMISSION_CHALLENGE, Step.ADMISSION_ACK)
+        fail(if (rejected) "Relay authentication rejected. Verify the current Relay and pairing code."
+            else "Relay disconnected", rejected)
+    }
+
+    private fun sendText(message: JSONObject) {
+        val s = message.toString()
+        require(s.toByteArray(Charsets.UTF_8).size <= MAX_ADMISSION_TEXT)
+        val ws = checkNotNull(socket)
+        check(ws.queueSize() + s.length <= 1024 * 1024 && ws.send(s))
     }
 
     private fun decrypt(bytes: ByteString): JSONObject =
@@ -446,7 +485,8 @@ internal class RelayConnection(
         ws?.cancel()
         noise?.close()
         noise = null
-        step = Step.READY
+        clientNonce = null
+        step = Step.ADMISSION_CHALLENGE
         pending.values.forEach { it.completeExceptionally(IllegalStateException("Disconnected")) }
         pending.clear()
         terminal?.close(message)

@@ -9,18 +9,18 @@ A lightweight companion for an **existing Herdr TUI session**, not another agent
 - Real ANSI terminal rendered by locally bundled xterm.js; no remote web pages, no agent-specific transcript parsing.
 - Read-only by default; explicitly take and release terminal control. Input and resize go to the same remote terminal as Herdr, not a newly spawned shell. Each input request is limited to 4096 UTF-8 bytes and oversized input is rejected, never partly sent.
 - Automatic foreground reconnection and session refresh. Closing/backgrounding the app disconnects and releases control. Reopen terminal in observe mode after disconnect; input is never automatically replayed.
-- Status, device identities and session payload are authenticated using the Noise XX protocol. A relay admission token authenticates connections at the TLS relay. The host static key from the pairing code is pinned before sending the phone identity. Paired-device credentials are stored in app-private AES-GCM ciphertext, using Android Keystore; one-time pairing tokens are never persisted.
+- Status, device identities and session payload are authenticated using the Noise XX protocol. An HMAC-SHA256 challenge/response mutually authenticates the relay and the phone using fresh nonces, without transmitting the configured admission token. The host static key from the pairing code is pinned before sending the phone identity. Paired-device credentials are stored in app-private AES-GCM ciphertext, using Android Keystore; one-time pairing tokens are never persisted.
 - No analytics, cloud account, file access, background service, or third-party push notification service.
 
 ## Install / pair
 
 1. Install the debug APK from the CI run's `herdlink-android-debug` artifact (verify the SHA256SUMS entry). This is a test build; production signing/release distribution is not configured yet. Debug builds from different CI runs can have different signing keys; upgrading may require uninstalling and pairing again.
-2. Configure your VPS relay with a publicly trusted TLS certificate and start HerdLink on the computer. Enable remote access only on computers you trust.
-3. In HerdLink Android, tap **Pair host** and scan the fresh pairing QR or paste the complete link. Pairing links contain secrets: don't share or screenshot them.
+2. Configure your VPS relay with a publicly trusted TLS certificate for `wss://`, or explicitly choose a direct `ws://IP:port` address when you do not have a domain or certificate. Start the matching HerdLink Host on the computer. Enable remote access only on computers you trust. Use a securely generated, high-entropy admission token.
+3. In HerdLink Android, tap **Pair host** and scan the fresh pairing QR or paste the complete link. Pairing links contain secrets: don't share or screenshot them. Direct WS requires an additional confirmation before the app makes any connection.
 4. Open the machine's **Sessions** list and tap a pane. Use **Take control** only when you want to type into its live terminal. **Release** returns to observe mode.
 5. To revoke a lost phone, remove its trusted key on the host. **Forget** only deletes the phone's local credentials, not the host's authorization.
 
-Android 8.0+ (API 26) with a modern Android System WebView is required. Camera is optional; pasted links work without camera permission. Public relays require `wss://` with normal platform TLS verification; self-signed TLS is intentionally not bypassed.
+Android 8.0+ (API 26) with a modern Android System WebView is required. Camera is optional; pasted links work without camera permission. WSS uses normal platform TLS verification; self-signed TLS is intentionally not bypassed. Direct WS is optional; the selected transport is never automatically downgraded and redirects are disabled. Without TLS, the relay endpoint, host routing ID, nonces/proofs, timing and traffic sizes are visible to the network. A weak token can be guessed offline from an observed proof, so use a long, randomly generated secret. An active network attacker may still relay, interrupt, or exhaust transport resources. The authenticated, pinned Noise channel protects the device identity, pairing token, messages and terminal contents even over WS; neither transport is a defense against every denial-of-service attempt. The app's cleartext permission enables only its explicitly selected WS relay path; the locally bundled terminal WebView still denies external navigation, network assets, and file access.
 
 ## Build / test
 
@@ -31,11 +31,11 @@ npm ci --ignore-scripts
 gradle --no-daemon testDebugUnitTest lintDebug assembleDebug
 ```
 
-The APK is at `app/build/outputs/apk/debug/app-debug.apk`. CI uploads the APK and SHA256SUMS on the main branch, feature branches and pull requests. The pinned npm package is copied into generated local assets during Gradle build. No JavaScript is downloaded or executed from the network at runtime. Android unit tests cover pairing validation, pinned Noise handshake, authenticated transport, replay rejection, snapshot ordering and bounded terminal streams, including a TLS mock relay that checks explicit control.
+The APK is at `app/build/outputs/apk/debug/app-debug.apk`. CI uploads the APK and SHA256SUMS on the main branch, feature branches and pull requests. The pinned npm package is copied into generated local assets during Gradle build. No JavaScript is downloaded or executed from the network at runtime. Android unit tests cover pairing validation, pinned Noise handshake, authenticated transport, replay rejection, snapshot ordering and bounded terminal streams, including WS and WSS mock relays that check explicit control, HMAC test vectors, wrong-token and reflected/replayed-proof rejection, and rejection of obsolete bearer/ready-only relays.
 
 ### Optional real Go relay interoperability test
 
-The companion Host/Relay repository provides `TestInteropServer`, an opt-in TLS fixture with a synthetic Herdr socket and terminal (it never opens your actual sessions). Warm the Android unit test build before starting the short-lived fixture:
+The companion Host/Relay repository provides `TestInteropServer`, an opt-in WS/WSS fixture with a synthetic Herdr socket and terminal (it never opens your actual sessions). Warm the Android unit test build before starting the short-lived fixture:
 
 ```sh
 # From the Android repository, with ../herdlink checked out
@@ -43,21 +43,25 @@ gradle --no-daemon testDebugUnitTest
 export HERDLINK_INTEROP_DIR="$(mktemp -d)"
 (cd ../herdlink && go test -v -run '^TestInteropServer$' -timeout=3m) &
 fixture_pid=$!
-gradle --no-daemon testDebugUnitTest --tests '*GoInteropTest' --rerun-tasks
+gradle --no-daemon testDebugUnitTest --rerun --tests '*GoInteropTest'
 wait "$fixture_pid"
 rm -rf "$HERDLINK_INTEROP_DIR"
 unset HERDLINK_INTEROP_DIR
 ```
 
-Run both peers in the same local network namespace. This test uses the fixture's ephemeral pairing data and test certificate, checks authenticated TLS/Noise connection, authoritative snapshot, ANSI observe, explicit control and input, and reconnection without the one-time pairing token. A physical Android device is still required to verify camera, Android Keystore, WebView rendering and mobile network lifecycle.
+For domainless direct WS, repeat with `export HERDLINK_INTEROP_WS=1` before starting both peers (use a fresh fixture directory), then unset that flag.
 
-## Protocol v1
+Run both peers in the same local network namespace. This test uses the fixture's ephemeral pairing data and test certificate, checks mutual relay HMAC and pinned Noise authentication on the selected transport, authoritative snapshot, ANSI observe, explicit control and input, and reconnection without the one-time pairing token. A physical Android device is still required to verify camera, Android Keystore, WebView rendering and mobile network lifecycle.
 
-See [HerdLink's protocol documentation](https://github.com/8DE4732A/herdlink). Phone connects to the relay's `/v1/client?host_id=...` using an admission Bearer token, waits for the ready frame, performs Noise XX (Curve25519/ChaChaPoly/SHA-256, pinned responder), and transmits only Noise ciphertext thereafter. A fresh device pairs using a short-lived token inside the encrypted channel. The phone uses `snapshot`, `terminal.open`, `terminal.input`, `terminal.resize`, and `terminal.close` RPCs. No mutating call is retried automatically.
+## Protocol v1, relay admission v2
+
+**Upgrade the Host, Relay and Android app together.** Pairing link `v=1` and application RPC schema are unchanged, but old bearer-auth builds are intentionally incompatible with admission v2. There is no bearer fallback.
+
+See [HerdLink's protocol documentation](https://github.com/8DE4732A/herdlink). The phone connects to `/v1/client?host_id=...` using the explicitly paired WS or WSS origin, without an Authorization header. Over the upgraded socket it sends a fresh 32-byte nonce, validates the relay's HMAC-SHA256 challenge proof in constant time, replies with its own role-bound proof, and requires the admission acknowledgment before accepting the ready frame. The transport then performs Noise XX (Curve25519/ChaChaPoly/SHA-256, pinned responder), and transmits only Noise ciphertext thereafter. A fresh device pairs using a short-lived token inside the encrypted channel. The phone uses `snapshot`, `terminal.open`, `terminal.input`, `terminal.resize`, and `terminal.close` RPCs. No mutating call is retried automatically.
 
 ## Limits
 
-This MVP targets foreground use with macOS/Linux Herdr servers exposing direct terminal sessions. It does not implement push notifications, file management, native agent conversation rendering, or remote starts of agents. Device UI/rendering, phone network transitions and real Herdr host integration require physical-device verification; CI exercises cryptographic and protocol logic on JVM.
+The app bounds accepted message lengths and internal request/output queues; OkHttp buffers incoming WebSocket messages before callback validation, so a malicious or compromised relay/network may still attempt memory or network denial of service. This MVP targets foreground use with macOS/Linux Herdr servers exposing direct terminal sessions. It does not implement push notifications, file management, native agent conversation rendering, or remote starts of agents. Device UI/rendering, phone network transitions and real Herdr host integration require physical-device verification; CI exercises cryptographic and protocol logic on JVM.
 
 ## License
 

@@ -27,9 +27,19 @@ class ProtocolTest {
         assertFalse(p.toString().contains(p.relayToken))
     }
 
-    @Test fun rejectsAmbiguousOrUnencryptedRelay() {
-        for (url in listOf("ws://relay.example.com", "https://relay.example.com", "wss://u@relay.example.com",
-            "wss://relay.example.com/path", "wss://relay.example.com?x=1", "wss://relay.example.com#frag")) {
+    @Test fun acceptsOnlyExplicitWebSocketOriginsWithoutDowngrade() {
+        val ws = HostProfile.parse(link(pairJson().put("relay_url", "ws://203.0.113.5:8789/")))
+        assertTrue(ws.cleartextRelay)
+        assertEquals("ws://203.0.113.5:8789/v1/client?host_id=" + "ab".repeat(16), ws.socketUrl())
+        val wss = HostProfile.parse(link(pairJson()))
+        assertFalse(wss.cleartextRelay)
+        assertTrue(wss.socketUrl().startsWith("wss://"))
+        val ipv6 = HostProfile.parse(link(pairJson().put("relay_url", "ws://[2001:db8::1]:8789")))
+        assertTrue(ipv6.socketUrl().startsWith("ws://[2001:db8::1]:8789/"))
+        for (url in listOf("http://relay.example.com", "https://relay.example.com", "wss://u@relay.example.com",
+            "wss://relay.example.com/path", "wss://relay.example.com?x=1", "wss://relay.example.com#frag",
+            "ws://u@relay.example.com", "ws://relay.example.com/extra", "ws://relay.example.com?token=x",
+            "ws://relay.example.com#frag")) {
             assertThrows(PairingException::class.java) { HostProfile.parse(link(pairJson().put("relay_url", url))) }
         }
         assertThrows(PairingException::class.java) { HostProfile.parse(link(pairJson().put("host_key", "bad"))) }

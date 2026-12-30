@@ -26,22 +26,28 @@ class GoInteropTest {
         val dir = File(directory!!)
         val pair = File(dir, "pair.json")
         val certFile = File(dir, "cert.pem")
-        withTimeout(30_000) { while (!pair.exists() || !certFile.exists()) delay(100) }
+        val directWs = System.getenv("HERDLINK_INTEROP_WS") == "1"
+        withTimeout(30_000) { while (!pair.exists() || (!directWs && !certFile.exists())) delay(100) }
         val raw = pair.readText().trim()
         val link = if (raw.startsWith("herdlink://")) raw else "herdlink://pair?data=" +
             Base64.getUrlEncoder().withoutPadding().encodeToString(raw.toByteArray())
         val profile = HostProfile.parse(link)
-        val cert = certFile.inputStream().use {
-            CertificateFactory.getInstance("X.509").generateCertificate(it) as X509Certificate
+        assertEquals(directWs, profile.cleartextRelay)
+        val builder = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+        if (!directWs) {
+            val cert = certFile.inputStream().use {
+                CertificateFactory.getInstance("X.509").generateCertificate(it) as X509Certificate
+            }
+            val certificates = HandshakeCertificates.Builder().addTrustedCertificate(cert).build()
+            builder.sslSocketFactory(certificates.sslSocketFactory(), certificates.trustManager)
         }
-        val certificates = HandshakeCertificates.Builder().addTrustedCertificate(cert).build()
-        val client = OkHttpClient.Builder()
-            .sslSocketFactory(certificates.sslSocketFactory(), certificates.trustManager)
-            .followRedirects(false).followSslRedirects(false).build()
-        // Fixture-only preflight distinguishes TLS/loopback problems from Noise.
-        client.newCall(okhttp3.Request.Builder().url(profile.relayUrl.replaceFirst("wss://", "https://") + "/health").build())
-            .execute().use { check(it.isSuccessful) { "Fixture TLS health failed: HTTP " + it.code } }
-        println("Interop: TLS connection reached fixture")
+        val client = builder.build()
+        // Fixture-only preflight distinguishes loopback/TLS problems from admission and Noise.
+        val httpUrl = if (directWs) profile.relayUrl.replaceFirst("ws://", "http://")
+            else profile.relayUrl.replaceFirst("wss://", "https://")
+        client.newCall(okhttp3.Request.Builder().url(httpUrl + "/health").build())
+            .execute().use { check(it.isSuccessful) { "Fixture health failed: HTTP " + it.code } }
+        println("Interop: ${if (directWs) "WS" else "WSS"} connection reached fixture")
         val saved = LinkedBlockingQueue<HostProfile>()
         val connection = RelayConnection(profile, client, { saved.add(it) }, "Interop Android")
         suspend fun expect(session: TerminalSession, marker: String) {

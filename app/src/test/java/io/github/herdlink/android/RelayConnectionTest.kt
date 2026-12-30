@@ -21,7 +21,11 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 class RelayConnectionTest {
-    @Test fun authenticatedTlsRelaySnapshotObserveAndExplicitControl() = runBlocking<Unit> {
+    @Test fun authenticatedTlsRelaySnapshotObserveAndExplicitControl() = runBlocking<Unit> { exercise(true) }
+
+    @Test fun authenticatedDirectWsRelaySnapshotObserveAndExplicitControl() = runBlocking<Unit> { exercise(false) }
+
+    private suspend fun exercise(tls: Boolean) {
         val cert = HeldCertificate.Builder().commonName("localhost").addSubjectAlternativeName("localhost").build()
         val serverCertificates = HandshakeCertificates.Builder().heldCertificate(cert).build()
         val clientCertificates = HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
@@ -33,12 +37,36 @@ class RelayConnectionTest {
         val hostErrors = LinkedBlockingQueue<Throwable>()
         val saved = LinkedBlockingQueue<HostProfile>()
         val server = MockWebServer()
-        server.useHttps(serverCertificates.sslSocketFactory(), false)
+        if (tls) server.useHttps(serverCertificates.sslSocketFactory(), false)
         server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
             var step = 0
             var crypto: CipherStatePair? = null
-            override fun onOpen(webSocket: WebSocket, response: okhttp3.Response) {
-                webSocket.send("""{"type":"ready"}""")
+            var admissionStep = 0
+            var nonce = ""
+            val serverNonce = "c".repeat(64)
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                try {
+                    when (admissionStep) {
+                        0 -> {
+                            val hello = RelayAdmission.parse(text, "relay.hello", setOf("type", "client_nonce"))
+                            nonce = hello.getString("client_nonce")
+                            val proof = RelayAdmission.proof("a".repeat(32), "server", "/v1/client", "ab".repeat(16), "", nonce, serverNonce)
+                            webSocket.send(JSONObject().put("type", "relay.challenge").put("server_nonce", serverNonce).put("proof", proof).toString())
+                            admissionStep++
+                        }
+                        1 -> {
+                            val proof = RelayAdmission.parse(text, "relay.proof", setOf("type", "proof"))
+                            assertEquals(RelayAdmission.proof("a".repeat(32), "client", "/v1/client", "ab".repeat(16), "", nonce, serverNonce), proof.getString("proof"))
+                            admissionStep++
+                            webSocket.send("""{"type":"relay.auth.ok"}""")
+                            webSocket.send("""{"type":"ready"}""")
+                        }
+                        else -> throw AssertionError("Unexpected admission text")
+                    }
+                } catch (e: Throwable) {
+                    hostErrors.add(e)
+                    webSocket.cancel()
+                }
             }
             fun send(ws: WebSocket, j: JSONObject) {
                 val input = j.toString().toByteArray()
@@ -48,6 +76,7 @@ class RelayConnectionTest {
             }
             override fun onMessage(webSocket: WebSocket, message: ByteString) {
                 try {
+                    assertEquals(2, admissionStep)
                     val frame = message.toByteArray()
                     when (step) {
                         0 -> {
@@ -101,7 +130,7 @@ class RelayConnectionTest {
             .sslSocketFactory(clientCertificates.sslSocketFactory(), clientCertificates.trustManager)
             .followRedirects(false).followSslRedirects(false)
             .build()
-        val profile = HostProfile("ab".repeat(16), "test", "wss://localhost:${server.port}",
+        val profile = HostProfile("ab".repeat(16), "test", "${if (tls) "wss" else "ws"}://localhost:${server.port}",
             b64(hostPublic), "a".repeat(32), b64(NoiseInitiator.newPrivateKey()), "b".repeat(32))
         val connection = RelayConnection(profile, client, { saved.add(it) }, "Test")
         try {
@@ -111,7 +140,8 @@ class RelayConnectionTest {
             assertEquals(LinkPhase.ONLINE, connection.state.value.phase)
             val upgrade = server.takeRequest(1, TimeUnit.SECONDS)!!
             assertEquals("/v1/client?host_id=" + profile.hostId, upgrade.path)
-            assertEquals("Bearer " + profile.relayToken, upgrade.getHeader("Authorization"))
+            assertNull(upgrade.getHeader("Authorization"))
+            assertFalse(upgrade.path!!.contains(profile.relayToken))
             val p = connection.snapshot.value.panes.single()
             val read = connection.openTerminal(p, false, 60, 20)
             withTimeout(5_000) { while (read.streamId == null) delay(20) }

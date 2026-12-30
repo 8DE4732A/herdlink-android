@@ -34,22 +34,29 @@ internal data class HostProfile(
         .put("host_key", hostKey).put("relay_token", relayToken).put("private_key", privateKey)
         .apply { if (includePairing) pairingToken?.let { put("pair_token", it) } }
 
-    fun socketUrl(): String = ("https://" + URI(relayUrl).rawAuthority).toHttpUrl()
-        .newBuilder().addPathSegments("v1/client").addQueryParameter("host_id", hostId).build().toString()
-        .replaceFirst("https://", "wss://")
+    val cleartextRelay: Boolean get() = URI(relayUrl).scheme == "ws"
+    fun socketUrl(): String {
+        val origin = validateRelay(relayUrl)
+        val httpScheme = if (cleartextRelay) "http" else "https"
+        val wsScheme = if (cleartextRelay) "ws" else "wss"
+        return ("$httpScheme://" + URI(origin).rawAuthority).toHttpUrl()
+            .newBuilder().addPathSegments("v1/client").addQueryParameter("host_id", hostId).build().toString()
+            .replaceFirst("$httpScheme://", "$wsScheme://")
+    }
 
     companion object {
         private val idPattern = Regex("[0-9a-f]{32}")
         internal fun validateRelay(url: String): String {
             val u = try { URI(url) } catch (_: Exception) { throw PairingException() }
-            if (u.scheme != "wss" || u.host == null || u.rawUserInfo != null ||
+            if (u.scheme !in setOf("ws", "wss") || u.host == null || u.rawUserInfo != null ||
                 u.rawQuery != null || u.rawFragment != null ||
                 (u.rawPath != "" && u.rawPath != "/") ||
                 u.port == 0 || u.port > 65535
-            ) throw PairingException("Relay must be a wss:// origin")
-            // HttpUrl also validates IP addresses and host syntax before passing credentials to OkHttp.
-            try { ("https://" + u.rawAuthority).toHttpUrl() } catch (_: Exception) { throw PairingException() }
-            return "wss://" + u.rawAuthority
+            ) throw PairingException("Relay must be a ws:// or wss:// origin")
+            // Validate host syntax without changing the explicitly selected scheme.
+            val httpScheme = if (u.scheme == "ws") "http" else "https"
+            try { ("$httpScheme://" + u.rawAuthority).toHttpUrl() } catch (_: Exception) { throw PairingException() }
+            return u.scheme + "://" + u.rawAuthority
         }
         private fun checked(j: JSONObject, priv: String, token: String?): HostProfile {
             val id = j.getString("host_id")
@@ -59,7 +66,7 @@ internal data class HostProfile(
             if (!idPattern.matches(id) ||
                 name.isBlank() || name.length > 128 || name.any(Char::isISOControl) ||
                 unb64(key).size != 32 ||
-                admission.length !in 32..512 || admission.any { it.code !in 33..126 } ||
+                admission.length !in 32..256 || admission.any { it.code !in 33..126 } ||
                 unb64(priv).size != 32 ||
                 (token != null && (token.length !in 16..512 || token.any { it.code !in 33..126 }))
             ) throw PairingException()

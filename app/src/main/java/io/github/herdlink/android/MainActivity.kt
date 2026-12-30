@@ -78,6 +78,7 @@ class MainActivity : ComponentActivity() {
 private fun App(model: FleetModel) {
     val connections by model.connections.collectAsStateWithLifecycle()
     val error by model.error.collectAsStateWithLifecycle()
+    val pendingCleartext by model.pendingCleartext.collectAsStateWithLifecycle()
     var selected by remember { mutableStateOf<RelayConnection?>(null) }
     var pane by remember { mutableStateOf<Pane?>(null) }
     var pairDialog by remember { mutableStateOf(false) }
@@ -157,6 +158,21 @@ private fun App(model: FleetModel) {
             dismissButton = { TextButton(onClick = { pairDialog = false }) { Text("Cancel") } }
         )
     }
+    pendingCleartext?.let { profile ->
+        AlertDialog(
+            onDismissRequest = model::cancelCleartextPair,
+            title = { Text("Connect over direct WS?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(profile.relayUrl, fontWeight = FontWeight.SemiBold)
+                    Text("The relay address, routing metadata and connection timing are visible to the network. Terminal data remains end-to-end encrypted and the relay uses mutual authentication, but network interference and denial of service are possible.")
+                    Text("WSS offers better transport protection when you have a TLS certificate.")
+                }
+            },
+            confirmButton = { TextButton(onClick = model::confirmCleartextPair) { Text("Use WS") } },
+            dismissButton = { TextButton(onClick = model::cancelCleartextPair) { Text("Cancel") } }
+        )
+    }
     remove?.let { c ->
         AlertDialog(onDismissRequest = { remove = null },
             title = { Text("Forget ${c.profile.hostName}?") },
@@ -193,6 +209,10 @@ private fun MachineCard(c: RelayConnection, onOpen: () -> Unit, onRemove: () -> 
                     else if (state.phase == LinkPhase.BLOCKED) MaterialTheme.colorScheme.error
                     else Color(0xFFB7C2BF))
             }
+            if (c.profile.cleartextRelay) {
+                Text("Direct WS · metadata visible", style = MaterialTheme.typography.labelMedium,
+                    color = Color(0xFFFFCD86))
+            }
             if (snapshot.loaded) {
                 Text("${snapshot.panes.count { it.status == "blocked" }} waiting · " +
                     "${snapshot.panes.count { it.status == "working" }} working · ${snapshot.panes.size} panes" +
@@ -223,6 +243,11 @@ private fun MachineScreen(c: RelayConnection, onBack: () -> Unit, onPane: (Pane)
             enabled = state.phase != LinkPhase.BLOCKED) { Text("Refresh") }
     }
     HorizontalDivider()
+    if (c.profile.cleartextRelay) {
+        Text("Direct WS · metadata visible; terminal encrypted",
+            Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            color = Color(0xFFFFCD86), style = MaterialTheme.typography.labelMedium)
+    }
     if (state.phase != LinkPhase.ONLINE && state.message.isNotEmpty()) {
         Text(state.message, Modifier.padding(16.dp))
     }

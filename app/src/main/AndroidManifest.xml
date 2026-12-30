@@ -6,7 +6,7 @@
         android:label="HerdLink"
         android:theme="@style/Theme.HerdLink"
         android:allowBackup="false"
-        android:usesCleartextTraffic="false"
+        android:usesCleartextTraffic="true"
         android:icon="@drawable/ic_herdlink">
         <activity android:name=".MainActivity"
             android:exported="true"

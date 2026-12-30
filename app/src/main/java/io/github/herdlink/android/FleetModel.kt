@@ -13,6 +13,9 @@ internal class FleetModel(app: Application) : AndroidViewModel(app) {
     val connections = _connections.asStateFlow()
     private val _error = MutableStateFlow<String?>(null)
     val error = _error.asStateFlow()
+    // This pending pairing (including its one-time token) exists only in memory.
+    private val _pendingCleartext = MutableStateFlow<HostProfile?>(null)
+    val pendingCleartext = _pendingCleartext.asStateFlow()
     private var foreground = false
 
     init {
@@ -31,6 +34,24 @@ internal class FleetModel(app: Application) : AndroidViewModel(app) {
             _error.value = e.message
             return false
         }
+        if (profile.cleartextRelay) {
+            _pendingCleartext.value = profile
+            return true
+        }
+        return addProfile(profile)
+    }
+
+    fun confirmCleartextPair() {
+        val profile = _pendingCleartext.value ?: return
+        _pendingCleartext.value = null
+        addProfile(profile)
+    }
+
+    fun cancelCleartextPair() {
+        _pendingCleartext.value = null
+    }
+
+    private fun addProfile(profile: HostProfile): Boolean {
         if (_connections.value.any { it.profile.hostId == profile.hostId }) {
             _error.value = "This machine is already listed. Remove it before pairing again."
             return false
@@ -69,6 +90,7 @@ internal class FleetModel(app: Application) : AndroidViewModel(app) {
     fun clearError() { _error.value = null }
 
     override fun onCleared() {
+        _pendingCleartext.value = null
         _connections.value.forEach { it.close() }
         http.dispatcher.executorService.shutdown()
         http.connectionPool.evictAll()
