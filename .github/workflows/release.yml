@@ -1,0 +1,112 @@
+name: Android Release
+on:
+  push:
+    # Normal releases: push vMAJOR.MINOR.PATCH after merging to main.
+    tags: ['v*']
+    # Initial release only: the merge introducing this marker publishes v0.1.0.
+    # GitHub does not apply paths filters to tag pushes.
+    branches: ['main']
+    paths: ['.github/first-release-v0.1.0']
+permissions:
+  contents: read
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build-release:
+    if: github.repository == '8DE4732A/herdlink-android'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      commit: ${{ steps.release.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: release
+        name: Verify release version and main ancestry
+        run: |
+          commit="$(git rev-parse HEAD)"
+          tag="$(bash scripts/release-ref.sh "$GITHUB_REF" "$commit")"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - run: npm ci --ignore-scripts
+      - run: node --test tests/terminal-*.test.cjs
+      - run: bash tests/release-ref-test.sh
+      - run: gradle --no-daemon --stacktrace testDebugUnitTest lintDebug assembleRelease
+      - name: Sign APK with pinned repository certificate
+        env:
+          HERDLINK_ANDROID_KEYSTORE_B64: ${{ secrets.HERDLINK_ANDROID_KEYSTORE_B64 }}
+          HERDLINK_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.HERDLINK_ANDROID_KEYSTORE_PASSWORD }}
+          HERDLINK_ANDROID_CERT_SHA256: ${{ vars.HERDLINK_ANDROID_CERT_SHA256 }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          bash scripts/sign-android-apk.sh app/build/outputs/apk/release/app-release-unsigned.apk "dist/herdlink-android-$RELEASE_TAG.apk"
+          (cd dist && sha256sum "herdlink-android-$RELEASE_TAG.apk" SIGNING_CERT_SHA256.txt > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-release-${{ steps.release.outputs.tag }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+  publish:
+    needs: build-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-release-${{ needs.build-release.outputs.tag }}
+          path: dist
+      - name: Publish exact tested commit and signed assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build-release.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.build-release.outputs.commit }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS)
+          # Initial main merge: create a lightweight tag at the precise tested
+          # commit. GITHUB_TOKEN-created tags do not trigger another workflow.
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" >/dev/null 2>&1; then
+              gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                -f ref="refs/tags/$RELEASE_TAG" -f sha="$RELEASE_COMMIT" >/dev/null
+            fi
+          fi
+          # Resolve lightweight or annotated tags, refuse moves or wrong targets.
+          resolved="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)"
+          [[ "$resolved" == "$RELEASE_COMMIT" ]] || { echo "Release tag target changed"; exit 1; }
+          if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite published assets."
+            exit 1
+          fi
+          cat > notes.md <<'NOTES'
+          HerdLink Android: lightweight remote access to existing Herdr sessions through a self-hosted relay.
+
+          - Local and shared saved-machine terminals, explicit control and release.
+          - Native live ANSI rendering, pinch zoom, fit-to-width, follow, copy and control keys.
+          - Stable APK signing; install future releases over the same package and certificate.
+          - First install from an older debug-signed build: uninstall it once, install this signed APK, and pair again.
+
+          Download the signed APK below. SHA256SUMS and the public signer certificate fingerprint are included.
+          Compatible with the current HerdLink host and WS/WSS relay; existing deployments do not require a relay upgrade.
+          NOTES
+          gh release create "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --verify-tag \
+            --title "HerdLink Android $RELEASE_TAG" --notes "$(cat notes.md)" --generate-notes \
+            "dist/herdlink-android-$RELEASE_TAG.apk" dist/SHA256SUMS dist/SIGNING_CERT_SHA256.txt
