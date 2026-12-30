@@ -360,7 +360,7 @@ private fun TerminalScreen(connection: RelayConnection, pane: Pane, onBack: () -
     var current by remember(pane, renderVersion) { mutableStateOf<TerminalSession?>(null) }
     var error by remember(pane, renderVersion) { mutableStateOf<String?>(null) }
     var textMode by remember(pane) { mutableStateOf(false) }
-    var autoFallbackUsed by remember(pane) { mutableStateOf(false) }
+
     var hasVisibleOutput by remember(pane, renderVersion) { mutableStateOf(false) }
     var renderedChunks by remember(pane, renderVersion) { mutableIntStateOf(0) }
     var textSnapshot by remember(pane) { mutableStateOf("") }
@@ -384,13 +384,11 @@ private fun TerminalScreen(connection: RelayConnection, pane: Pane, onBack: () -
     // before showing text. Control on the fallback is a new explicit action.
     LaunchedEffect(renderVersion, status, error, textMode, writable, state.phase) {
         if (!textMode && state.phase == LinkPhase.ONLINE &&
-            (!autoFallbackUsed || writable && error != null) &&
-            (status == "Read only" || error != null || current?.stopped == true)) {
+            (status == "Read only" || status == "Control" || error != null || current?.stopped == true)) {
             if (error == null && current?.stopped != true) delay(3500)
             if (!hasVisibleOutput || error != null || current?.stopped == true) {
                 current?.let { connection.stopTerminal(it) }
                 controlEpoch = null
-                autoFallbackUsed = true
                 textMode = true
                 renderVersion++
             }
@@ -444,7 +442,7 @@ private fun TerminalScreen(connection: RelayConnection, pane: Pane, onBack: () -
         }
     }
     val canInput = writable && current?.stopped == false && current?.streamId != null &&
-        state.phase == LinkPhase.ONLINE && paneCurrent && (!textMode || textHealthy)
+        state.phase == LinkPhase.ONLINE && paneCurrent && (if (textMode) textHealthy else hasVisibleOutput)
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("‹ Back") }
@@ -465,10 +463,9 @@ private fun TerminalScreen(connection: RelayConnection, pane: Pane, onBack: () -
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             val displayStatus = if (!paneCurrent) "Machine changed. Return to sessions."
                 else if (textMode) (if (writable) "$status · " else "") + textStatus
-                else error ?: if (status == "Read only" || status == "Control") "$status · $renderedChunks chunks" else status
+                else error ?: if (status == "Read only" || status == "Control") "$status · $renderedChunks frames" + if (!hasVisibleOutput) " · waiting for text" else "" else status
             Text(displayStatus, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
             TextButton(enabled = !writable && state.phase == LinkPhase.ONLINE && paneCurrent, onClick = {
-                autoFallbackUsed = true
                 current?.let { connection.stopTerminal(it) }
                 textMode = !textMode
                 renderVersion++
@@ -494,8 +491,8 @@ private fun TerminalScreen(connection: RelayConnection, pane: Pane, onBack: () -
             } else {
                 key(pane.machineId, pane.generation, renderVersion) {
                     AndroidView(factory = { context ->
-                        TerminalView(context, connection, pane, writable, controlEpoch,
-                            onSession = { current = it }, onDisplay = { renderedChunks++; if (it) hasVisibleOutput = true },
+                        NativeTerminalSurface(context, connection, pane, writable, controlEpoch,
+                            onSession = { current = it }, onDisplay = { renderedChunks++; hasVisibleOutput = it },
                             onError = { error = it })
                     }, modifier = Modifier.fillMaxSize(), onRelease = { it.dispose() })
                 }

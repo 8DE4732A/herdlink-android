@@ -15,6 +15,7 @@
   let lastReady = null;
   let receiveSequence = 0;
   let ack = null;
+  let screen = null;
   let resizeTimer;
 
   function measure() {
@@ -94,6 +95,61 @@
   setTimeout(() => {
     if (!term) window.herdlinkInitialize(window.innerWidth || 640, window.innerHeight || 400, false);
   }, 700);
+  // xterm parses ANSI, but Android paints the actual screen. Using the
+  // buffer rather than DOM/canvas pixels avoids vendor WebView compositing
+  // bugs and stale viewport/scrollback positions.
+  const palette = [0x000000,0xcd0000,0x00cd00,0xcdcd00,0x0000ee,0xcd00cd,0x00cdcd,0xe5e5e5,
+    0x7f7f7f,0xff0000,0x00ff00,0xffff00,0x5c5cff,0xff00ff,0x00ffff,0xffffff];
+  function paletteColor(n) {
+    if (n < 16) return palette[n];
+    if (n < 232) {
+      const k=n-16, v=x=>x===0?0:55+x*40;
+      return (v(Math.floor(k/36))<<16)|(v(Math.floor(k/6)%6)<<8)|v(k%6);
+    }
+    const v=8+(n-232)*10; return (v<<16)|(v<<8)|v;
+  }
+  function cellColor(cell, foreground) {
+    if (foreground ? cell.isFgRGB() : cell.isBgRGB()) return foreground ? cell.getFgColor() : cell.getBgColor();
+    if (foreground ? cell.isFgPalette() : cell.isBgPalette()) return paletteColor(foreground ? cell.getFgColor() : cell.getBgColor());
+    return foreground ? 0xdce4dc : 0x0b1212;
+  }
+  function captureScreen(sequence) {
+    const b = term.buffer.active;
+    const top = Number.isInteger(b.baseY) ? b.baseY : b.viewportY;
+    const cursorRow = Math.max(0, Math.min(term.rows-1, b.cursorY || 0));
+    let text = "", spans = [], visible = false, firstRow = -1;
+    const cellRef = b.getNullCell?.();
+    for (let row = 0; row < term.rows; row++) {
+      if (row) text += "\n";
+      const line = b.getLine(top + row);
+      if (!line) continue;
+      const actual = line.translateToString(true, 0, term.cols);
+      if (actual.trim().length) { visible = true; if (firstRow < 0) firstRow = row; }
+      if (typeof line.getCell !== "function") { text += actual; continue; }
+      let run = null;
+      for (let col=0; col<term.cols; col++) {
+        const cell = line.getCell(col,cellRef);
+        if (!cell) break;
+        if (cell.getWidth() === 0) continue;
+        let fg=cellColor(cell,true), bg=cellColor(cell,false);
+        if (cell.isInverse()) [fg,bg]=[bg,fg];
+        if (cell.isInvisible()) fg=bg;
+        const flags=(cell.isBold()?1:0)|(cell.isItalic()?2:0)|(cell.isUnderline()?4:0);
+        const chars=cell.getChars()||" ";
+        const start=text.length; text+=chars;
+        if (run && run[2]===fg && run[3]===bg && run[4]===flags) run[1]=text.length;
+        else {
+          run=[start,text.length,fg,bg,flags];
+          if (spans.length<4096 && (fg!==0xdce4dc||bg!==0x0b1212||flags)) spans.push(run);
+        }
+      }
+    }
+    // Bound IPC even for malicious or pathological terminal output. Plain
+    // text remains available if ANSI style metadata is too large.
+    if (text.length>65536) throw new Error("terminal screen exceeds limit");
+    return {sequence, text, spans, visible, cursorRow, firstRow};
+  }
+  window.herdlinkGetScreen = sequence => screen?.sequence === sequence ? screen : null;
   window.receiveOutput = function(encoded, width, height, sequence) {
     try {
       if (!term) return false;
@@ -104,15 +160,12 @@
       const binary = atob(encoded);
       const bytes = Uint8Array.from(binary, ch => ch.charCodeAt(0));
       term.write(bytes, () => {
-        const buffer = term.buffer.active;
-        let visible = false;
-        for (let row = 0; row < term.rows; row++) {
-          const line = buffer.getLine(buffer.viewportY + row);
-          if (line && line.translateToString(true).trim().length) { visible = true; break; }
-        }
-        term.refresh(0, term.rows - 1);
-        ack = {type: "ack", visible, sequence: currentSequence};
-        bridge(ack);
+        try {
+          screen = captureScreen(currentSequence);
+          term.refresh(0, term.rows - 1);
+          ack = {type: "ack", visible: screen.visible, sequence: currentSequence};
+          bridge(ack);
+        } catch (_) { bridge({type:"display.error"}); }
       });
       return true;
     } catch (_) {

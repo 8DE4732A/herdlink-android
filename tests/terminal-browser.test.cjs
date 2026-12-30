@@ -35,6 +35,10 @@ test('native bootstrap with zero CSS measurements paints Herdr-style ANSI in act
         const poll=setInterval(()=>{
           const ack=window.herdlinkGetAck?.();
           if(ack?.sequence===42&&ack.visible){
+            const screen=window.herdlinkGetScreen(42);
+            if(screen?.text.includes('HERDLINK_TEST')&&screen.spans.some(s=>s[2]===0xdce6dc)){
+              document.body.dataset.nativeScreen='visible';
+            }
             document.body.dataset.ack='visible';
             clearInterval(poll);
           }
@@ -58,6 +62,7 @@ test('native bootstrap with zero CSS measurements paints Herdr-style ANSI in act
         proc.on('error',reject);proc.on('close',code=>{clearTimeout(timer);if(code===0)resolve(out);else reject(new Error(`Chrome exited ${code}: ${errors.slice(-500)}`));});
       });
       assert.match(stdout,/data-native="ready"/, 'native bootstrap did not establish viewport');
+      assert.match(stdout,/data-native-screen="visible"/, 'native screen output and ANSI color missing');
       assert.match(stdout,/data-ack="visible"/, 'numbered renderer acknowledgment missing');
       assert.match(stdout,/class="xterm-rows"[^>]*>[\s\S]*?<span[^>]*>HERDLINK_TEST<\/span>/,
         'terminal marker did not appear in the painted xterm rows');

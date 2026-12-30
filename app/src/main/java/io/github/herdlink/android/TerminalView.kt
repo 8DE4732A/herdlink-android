@@ -31,6 +31,8 @@ internal class TerminalView(
     private val onSession: (TerminalSession) -> Unit,
     private val onDisplay: (Boolean) -> Unit,
     private val onError: (String) -> Unit,
+    private val onScreen: (JSONObject) -> Boolean,
+    private val openSession: ((Int, Int) -> TerminalSession)? = null,
 ) : WebView(context) {
     private val origin = "https://appassets.androidplatform.net"
     private val files = setOf("index.html", "xterm.js", "xterm.css", "terminal.js", "terminal.css")
@@ -46,10 +48,11 @@ internal class TerminalView(
     private var ready = false
     private var pageFinished = false
     private var checkingAck = false
+    private var checkingScreen = false
     private var frameSequence = 0
 
-    private fun parseJavascriptResult(result: String?): JSONObject? {
-        if (result == null || result == "null" || result.length > 1024) return null
+    private fun parseJavascriptResult(result: String?, limit: Int = 1024): JSONObject? {
+        if (result == null || result == "null" || result.length > limit) return null
         return try {
             when (val value = JSONTokener(result).nextValue()) {
                 is JSONObject -> value
@@ -96,7 +99,7 @@ internal class TerminalView(
                     failDisplay("Live terminal display stopped responding.")
                     return
                 }
-                if (elapsed > 150L && !checkingAck) {
+                if (elapsed > 150L && !checkingAck && !checkingScreen) {
                     checkingAck = true
                     evaluateJavascript("typeof window.herdlinkGetAck === 'function' ? window.herdlinkGetAck() : null") { result ->
                         checkingAck = false
@@ -183,18 +186,38 @@ internal class TerminalView(
                 val rows = message.optInt("rows", 24).coerceIn(5, 120)
                 // Observation does not resize the desktop PTY. Capture a broad
                 // viewport to avoid clipping a prompt below the phone's height.
-                val s = connection.openTerminal(pane, writable,
-                    if (writable) cols else cols.coerceAtLeast(120),
-                    if (writable) rows else rows.coerceAtLeast(60), controlEpoch = controlEpoch)
+                val captureCols = if (writable) cols else cols.coerceAtLeast(120)
+                val captureRows = if (writable) rows else rows.coerceAtLeast(60)
+                val s = openSession?.invoke(captureCols, captureRows)
+                    ?: connection.openTerminal(pane, writable, captureCols, captureRows, controlEpoch = controlEpoch)
                 session = s
                 onSession(s)
                 evaluateJavascript("window.setWritable($writable)", null)
                 handler.post(pump)
             }
             "ack" -> {
-                if (waiting && message.optInt("sequence", -1) == frameSequence) {
-                    waiting = false
-                    onDisplay(message.optBoolean("visible"))
+                if (waiting && !checkingScreen && message.optInt("sequence", -1) == frameSequence) {
+                    // An ACK only means xterm parsed bytes. Count a frame only
+                    // after retrieving the corresponding screen and passing it
+                    // to the native visible surface, not after a DOM update.
+                    checkingScreen = true
+                    val sequence = frameSequence
+                    evaluateJavascript("window.herdlinkGetScreen($sequence)") { result ->
+                        checkingScreen = false
+                        if (destroyed || displayFailed || session?.stopped != false) return@evaluateJavascript
+                        val screen = parseJavascriptResult(result, 512 * 1024)
+                        if (screen == null || screen.optInt("sequence", -1) != sequence) {
+                            failDisplay("Live terminal screen could not be decoded.")
+                            return@evaluateJavascript
+                        }
+                        try {
+                            val visible = onScreen(screen)
+                            waiting = false
+                            onDisplay(visible)
+                        } catch (_: Exception) {
+                            failDisplay("Native terminal screen could not be displayed.")
+                        }
+                    }
                 }
             }
             "display.error" -> failDisplay("Live terminal rendering failed.")
