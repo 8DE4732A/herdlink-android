@@ -21,7 +21,7 @@ test('native bootstrap with zero CSS measurements paints Herdr-style ANSI in act
     const bridge = `window.HerdLink={postMessage(raw){const msg=JSON.parse(raw);if(msg.type==='ready'){
       window.receiveOutput('${ansi}',120,60,42);
     }else if(msg.type==='ack'&&msg.visible&&msg.sequence===42){
-      setTimeout(()=>{if(document.querySelector('.xterm-rows')?.textContent.includes('HERDLINK_TEST'))document.body.dataset.test='passed';},250);
+      document.body.dataset.ack='visible';
     }else if(msg.type==='display.error'){document.body.dataset.test='error';}}};
       window.addEventListener('DOMContentLoaded',()=>{
         const box=document.getElementById('terminal');
@@ -30,6 +30,15 @@ test('native bootstrap with zero CSS measurements paints Herdr-style ANSI in act
         const ready=window.herdlinkInitialize(360,720,false);
         delete box.clientWidth; delete box.clientHeight;
         if(ready?.type==='ready'&&ready.cols>=20&&ready.rows>=20)document.body.dataset.native='ready';
+        // Check the Android-native polling path as well as the bridge event.
+        // DOM paint may occur after the write callback under virtual time.
+        const poll=setInterval(()=>{
+          const ack=window.herdlinkGetAck?.();
+          if(ack?.sequence===42&&ack.visible){
+            document.body.dataset.ack='visible';
+            clearInterval(poll);
+          }
+        },50);
       });`;
     const assets = {
       '/': [html,'text/html'], '/index.html':[html,'text/html'],
@@ -49,6 +58,8 @@ test('native bootstrap with zero CSS measurements paints Herdr-style ANSI in act
         proc.on('error',reject);proc.on('close',code=>{clearTimeout(timer);if(code===0)resolve(out);else reject(new Error(`Chrome exited ${code}: ${errors.slice(-500)}`));});
       });
       assert.match(stdout,/data-native="ready"/, 'native bootstrap did not establish viewport');
-      assert.match(stdout,/data-test="passed"/, 'terminal marker did not appear in xterm DOM');
+      assert.match(stdout,/data-ack="visible"/, 'numbered renderer acknowledgment missing');
+      assert.match(stdout,/class="xterm-rows"[^>]*>[\s\S]*?<span[^>]*>HERDLINK_TEST<\/span>/,
+        'terminal marker did not appear in the painted xterm rows');
     } finally {server.close();}
   });
