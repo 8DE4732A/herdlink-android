@@ -1,6 +1,11 @@
 package io.github.herdlink.android
 
 import android.os.Bundle
+import android.os.PersistableBundle
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -45,8 +50,12 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -360,7 +369,16 @@ private fun TerminalScreen(connection: RelayConnection, pane: Pane, onBack: () -
     var current by remember(pane, renderVersion) { mutableStateOf<TerminalSession?>(null) }
     var error by remember(pane, renderVersion) { mutableStateOf<String?>(null) }
     var textMode by remember(pane) { mutableStateOf(false) }
-
+    var fontSp by rememberSaveable(pane.machineId, pane.id) { mutableStateOf(12f) }
+    var fitWidth by rememberSaveable(pane.machineId, pane.id) { mutableStateOf(false) }
+    var follow by rememberSaveable(pane.machineId, pane.id) { mutableStateOf(true) }
+    var keyboardPanel by remember(pane) { mutableStateOf(true) }
+    var appendEnter by remember(pane) { mutableStateOf(true) }
+    var nativeSurface by remember(pane, renderVersion) { mutableStateOf<NativeTerminalSurface?>(null) }
+    val viewport = TerminalViewport(fontSp, fitWidth, follow)
+    val context = LocalContext.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
     var hasVisibleOutput by remember(pane, renderVersion) { mutableStateOf(false) }
     var renderedChunks by remember(pane, renderVersion) { mutableIntStateOf(0) }
     var textSnapshot by remember(pane) { mutableStateOf("") }
@@ -443,6 +461,12 @@ private fun TerminalScreen(connection: RelayConnection, pane: Pane, onBack: () -
     }
     val canInput = writable && current?.stopped == false && current?.streamId != null &&
         state.phase == LinkPhase.ONLINE && paneCurrent && (if (textMode) textHealthy else hasVisibleOutput)
+    fun zoomBy(delta: Float) {
+        val base = if (fitWidth && !textMode) nativeSurface?.currentFontSp ?: fontSp else fontSp
+        fontSp = TerminalViewport.boundFont(base + delta)
+        fitWidth = false
+    }
+
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("‹ Back") }
@@ -478,6 +502,38 @@ private fun TerminalScreen(connection: RelayConnection, pane: Pane, onBack: () -
                 }) { Text("Reopen") }
             }
         }
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = { zoomBy(-1f) }) { Text("−", fontSize = 18.sp) }
+            TextButton(onClick = { fontSp = 12f; fitWidth = false }) {
+                Text(if (fitWidth && !textMode) "Reset" else "${fontSp.toInt()}sp")
+            }
+            TextButton(onClick = { zoomBy(1f) }) { Text("+", fontSize = 18.sp) }
+            if (!textMode) {
+                TextButton(onClick = { fitWidth = !fitWidth }) {
+                    Text(if (fitWidth) "✓ Fit" else "Fit")
+                }
+                TextButton(onClick = { follow = !follow }) {
+                    Text(if (follow) "✓ Follow" else "Follow")
+                }
+            }
+            TextButton(enabled = paneCurrent && state.phase == LinkPhase.ONLINE &&
+                (if (textMode) textHealthy && textSnapshot.isNotBlank() else hasVisibleOutput), onClick = {
+                val content = if (textMode) textSnapshot else nativeSurface?.copyScreenText()
+                if (!content.isNullOrBlank()) {
+                    val clip = ClipData.newPlainText("Terminal screen", content)
+                    clip.description.extras = PersistableBundle().apply {
+                        putBoolean("android.content.extra.IS_SENSITIVE", true)
+                    }
+                    (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(clip)
+                    Toast.makeText(context, "Terminal copied", Toast.LENGTH_SHORT).show()
+                }
+            }) { Text("Copy") }
+            if (writable) TextButton(onClick = {
+                keyboardPanel = !keyboardPanel
+                if (!keyboardPanel) { keyboard?.hide(); focusManager.clearFocus() }
+            }) { Text(if (keyboardPanel) "Hide keys" else "Show keys") }
+        }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (textMode) {
                 Column(Modifier.fillMaxSize().padding(12.dp).verticalScroll(rememberScrollState())) {
@@ -485,7 +541,7 @@ private fun TerminalScreen(connection: RelayConnection, pane: Pane, onBack: () -
                         style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                     SelectionContainer {
                         Text(textSnapshot.ifBlank { textStatus }, modifier = Modifier.padding(top = 8.dp),
-                            fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 16.sp)
+                            fontFamily = FontFamily.Monospace, fontSize = fontSp.sp, lineHeight = (fontSp * 1.3f).sp)
                     }
                 }
             } else {
@@ -493,18 +549,32 @@ private fun TerminalScreen(connection: RelayConnection, pane: Pane, onBack: () -
                     AndroidView(factory = { context ->
                         NativeTerminalSurface(context, connection, pane, writable, controlEpoch,
                             onSession = { current = it }, onDisplay = { renderedChunks++; hasVisibleOutput = it },
-                            onError = { error = it })
-                    }, modifier = Modifier.fillMaxSize(), onRelease = { it.dispose() })
+                            onError = { error = it },
+                            onViewportChange = { changed ->
+                                fontSp = changed.fontSp
+                                fitWidth = changed.fitWidth
+                                follow = changed.follow
+                            }, initialViewport = viewport).also { nativeSurface = it }
+                    }, modifier = Modifier.fillMaxSize(), update = { it.updateViewport(viewport) },
+                        onRelease = {
+                            if (nativeSurface === it) nativeSurface = null
+                            it.dispose()
+                        })
                 }
             }
         }
         var text by remember(pane, renderVersion) { mutableStateOf("") }
-        if (writable) {
+        if (writable && keyboardPanel) {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 val keys = listOf("Esc" to "\u001b", "Tab" to "\t", "Ctrl+C" to "\u0003",
                     "↑" to "\u001b[A", "↓" to "\u001b[B", "←" to "\u001b[D", "→" to "\u001b[C",
-                    "⌫" to "\u007f", "Enter" to "\r")
+                    "⌫" to "\u007f", "Enter" to "\r",
+                    "Ctrl+D" to "\u0004", "Ctrl+L" to "\u000c", "Shift+Tab" to "\u001b[Z",
+                    "Home" to "\u001b[H", "End" to "\u001b[F", "PgUp" to "\u001b[5~", "PgDn" to "\u001b[6~")
+                OutlinedButton(enabled = canInput, onClick = { appendEnter = !appendEnter }) {
+                    Text(if (appendEnter) "↵ on" else "↵ off")
+                }
                 keys.forEach { (label, code) ->
                     OutlinedButton(enabled = canInput, onClick = {
                         current?.let { connection.input(it, code.toByteArray()) }
@@ -517,9 +587,9 @@ private fun TerminalScreen(connection: RelayConnection, pane: Pane, onBack: () -
                     enabled = canInput)
                 Spacer(Modifier.width(8.dp))
                 Button(enabled = canInput && text.isNotEmpty(), onClick = {
-                    current?.let { connection.input(it, (text + "\r").toByteArray()) }
+                    current?.let { connection.input(it, (text + if (appendEnter) "\r" else "").toByteArray()) }
                     text = ""
-                }) { Text("Send ↵") }
+                }) { Text(if (appendEnter) "Send ↵" else "Send") }
             }
         }
     }
@@ -535,6 +605,7 @@ private fun TerminalScreen(connection: RelayConnection, pane: Pane, onBack: () -
                     // current authenticated socket's explicit grant.
                     current?.let { connection.stopTerminal(it) }
                     controlEpoch = grant
+                    keyboardPanel = true
                     renderVersion++
                 }
             }) { Text("Take control") } },

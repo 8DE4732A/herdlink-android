@@ -6,6 +6,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.widget.FrameLayout
+import android.view.MotionEvent
+import android.view.InputDevice
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.*
@@ -31,6 +33,8 @@ class TerminalRendererSmokeTest {
         val failure = AtomicReference<String?>(null)
         val viewRef = AtomicReference<NativeTerminalSurface>()
         val frames = AtomicInteger()
+        val changed = AtomicReference<TerminalViewport>()
+        val openCount = AtomicInteger()
         val scenario = ActivityScenario.launch(MainActivity::class.java)
         try {
             scenario.onActivity { activity ->
@@ -39,7 +43,8 @@ class TerminalRendererSmokeTest {
                     false, null, onSession = { ready.countDown() },
                     onDisplay = { frames.incrementAndGet(); if (it) displayed.countDown() },
                     onError = { failure.set(it); ready.countDown() },
-                    openSession = { _, _ -> stream })
+                    openSession = { _, _ -> openCount.incrementAndGet(); stream },
+                    onViewportChange = { changed.set(it) })
                 viewRef.set(view)
                 holder.addView(view, FrameLayout.LayoutParams(0,0))
                 activity.setContentView(holder)
@@ -85,6 +90,25 @@ class TerminalRendererSmokeTest {
             }
             assertTrue("native terminal marker was not painted on the visible screen", painted)
             assertNull(failure.get())
+            scenario.onActivity {
+                val view = viewRef.get()
+                assertTrue(view.copyScreenText()!!.contains("HERDLINK_ANDROID_RENDER"))
+                view.updateViewport(TerminalViewport(20f, fitWidth = false, follow = true))
+                assertTrue(view.currentFontSp > 18f)
+                view.updateViewport(TerminalViewport(20f, fitWidth = true, follow = true))
+                assertTrue("fit a 120-column viewport", view.currentFontSp < 18f)
+                view.updateViewport(TerminalViewport(12f))
+                // Actual two-pointer Android touch events, not a call to zoomTo.
+                pinch(view)
+                assertNotNull("pinch did not update the viewport", changed.get())
+                assertFalse("manual pinch must pause follow", changed.get().follow)
+                assertFalse(changed.get().fitWidth)
+                assertTrue("pinch did not enlarge the terminal", changed.get().fontSp > 12f)
+                assertEquals(1, openCount.get())
+                assertEquals("fixture-stream", stream.streamId)
+                assertFalse(stream.stopped)
+            }
+            assertNull(failure.get())
         } finally {
             scenario.onActivity {
                 viewRef.get()?.let { view ->
@@ -98,4 +122,30 @@ class TerminalRendererSmokeTest {
             client.connectionPool.evictAll()
         }
     }
+    private fun pinch(view: NativeTerminalSurface) {
+        val start = SystemClock.uptimeMillis()
+        val centerX = view.width / 2f
+        val centerY = view.height / 2f
+        fun event(action: Int, count: Int, span: Float, time: Long) {
+            val props = Array(count) { i -> MotionEvent.PointerProperties().apply {
+                id = i; toolType = MotionEvent.TOOL_TYPE_FINGER
+            } }
+            val coords = Array(count) { i -> MotionEvent.PointerCoords().apply {
+                x = centerX + if (i == 0) -span / 2f else span / 2f
+                y = centerY
+                pressure = 1f; size = 1f
+            } }
+            val motion = MotionEvent.obtain(start, start + time, action, count, props, coords,
+                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+            view.dispatchTouchEvent(motion)
+            motion.recycle()
+        }
+        val unit = view.width / 10f
+        event(MotionEvent.ACTION_DOWN, 1, unit, 0)
+        event(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), 2, unit, 20)
+        for (i in 2..7) event(MotionEvent.ACTION_MOVE, 2, unit * i, (i * 40).toLong())
+        event(MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), 2, unit * 7, 320)
+        event(MotionEvent.ACTION_UP, 1, unit * 7, 340)
+    }
+
 }

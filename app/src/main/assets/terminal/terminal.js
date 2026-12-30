@@ -117,14 +117,17 @@
     const b = term.buffer.active;
     const top = Number.isInteger(b.baseY) ? b.baseY : b.viewportY;
     const cursorRow = Math.max(0, Math.min(term.rows-1, b.cursorY || 0));
-    let text = "", spans = [], visible = false, firstRow = -1;
+    let text = "", spans = [], visible = false, firstRow = -1, firstColumn = 0;
     const cellRef = b.getNullCell?.();
     for (let row = 0; row < term.rows; row++) {
       if (row) text += "\n";
       const line = b.getLine(top + row);
       if (!line) continue;
       const actual = line.translateToString(true, 0, term.cols);
-      if (actual.trim().length) { visible = true; if (firstRow < 0) firstRow = row; }
+      if (actual.trim().length) {
+        visible = true;
+        if (firstRow < 0) { firstRow = row; firstColumn = actual.search(/\S/); }
+      }
       if (typeof line.getCell !== "function") { text += actual; continue; }
       let run = null;
       for (let col=0; col<term.cols; col++) {
@@ -147,7 +150,7 @@
     // Bound IPC even for malicious or pathological terminal output. Plain
     // text remains available if ANSI style metadata is too large.
     if (text.length>65536) throw new Error("terminal screen exceeds limit");
-    return {sequence, text, spans, visible, cursorRow, firstRow};
+    return {sequence, text, spans, visible, cursorRow, cursorColumn: b.cursorX || 0, firstRow, firstColumn, cols: term.cols};
   }
   window.herdlinkGetScreen = sequence => screen?.sequence === sequence ? screen : null;
   window.receiveOutput = function(encoded, width, height, sequence) {
